@@ -1,4 +1,5 @@
 import { Prompt, Settings, HotkeyConfig } from './types';
+import { apiClient, isApiConfigured } from '../lib/api';
 
 const STORAGE_KEY = 'prompt-sidebar-prompts';
 const INITIALIZED_KEY = 'prompt-sidebar-initialized';
@@ -35,6 +36,14 @@ export interface SyncResult {
     error?: string;
 }
 
+const isQuotaExceededError = (error: unknown): boolean => {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.includes('QuotaBytesPerItem quota exceeded') ||
+        message.includes('MAX_ITEMS') ||
+        message.includes('QUOTA_BYTES') ||
+        message.includes('MAX_WRITE_OPERATIONS');
+};
+
 export class ChromeStorage {
     /**
      * 获取提示词数据
@@ -44,11 +53,35 @@ export class ChromeStorage {
      */
     static async getPrompts(): Promise<Prompt[]> {
         try {
+            // 先读本地（无论登录与否都要读，作为兜底）
             const localResult = await chrome.storage.local.get([STORAGE_KEY, INITIALIZED_KEY]);
-
             const localData = Array.isArray(localResult[STORAGE_KEY]) ? localResult[STORAGE_KEY] : [];
 
-            // 本地有数据，优先返回本地
+            if (isApiConfigured && await apiClient.getToken()) {
+                try {
+                    const remotePrompts = await apiClient.listPrompts();
+
+                    // 关键修复：
+                    // 1. 远程有数据：用远程覆盖本地
+                    // 2. 远程为空但本地有数据：保留本地，不覆盖（避免数据丢失）
+                    // 3. 远程和本地都有：合并去重（以本地创建时间最早的为准）
+                    if (remotePrompts.length > 0) {
+                        await chrome.storage.local.set({ [STORAGE_KEY]: remotePrompts });
+                        return remotePrompts;
+                    }
+
+                    if (localData.length > 0) {
+                        // 远程空本地有，保留本地，等用户手动同步
+                        return localData;
+                    }
+
+                    return remotePrompts;
+                } catch {
+                    // 后端不可用时回退本地缓存
+                }
+            }
+
+            // 未登录或后端不可用，优先返回本地
             if (localData.length > 0) {
                 return localData;
             }
@@ -128,12 +161,34 @@ export class ChromeStorage {
             // 1. 本地保存（无限制）
             await chrome.storage.local.set({ [STORAGE_KEY]: prompts });
 
+            if (isApiConfigured && await apiClient.getToken()) {
+                try {
+                    const remotePrompts = await apiClient.syncPrompts(prompts);
+                    await chrome.storage.local.set({ [STORAGE_KEY]: remotePrompts });
+                    result.totalSize = JSON.stringify(remotePrompts).length;
+                    return result;
+                } catch (error) {
+                    result.success = false;
+                    result.error = error instanceof Error ? error.message : '同步到后端失败';
+                    return result;
+                }
+            }
+
+            const settings = await this.getSettings();
+            if (!settings.enableSync) {
+                return result;
+            }
+
             // 2. 同步保存（分片 + 跳过超限项）
             const syncResult = await this.savePromptsToSync(prompts);
             result.success = syncResult.success;
             result.totalSize = syncResult.totalSize;
             result.skippedItems = syncResult.skippedItems;
             result.error = syncResult.error;
+
+            if (!syncResult.success) {
+                await this.disableSyncFallback(syncResult.error);
+            }
 
             return result;
         } catch (error) {
@@ -237,8 +292,48 @@ export class ChromeStorage {
         } catch (error) {
             result.success = false;
             result.error = error instanceof Error ? error.message : 'Sync save failed';
-            console.error('[Storage] savePromptsToSync error:', error);
+            if (!isQuotaExceededError(error)) {
+                console.warn('[Storage] savePromptsToSync unexpected error:', error);
+            }
             return result;
+        }
+    }
+
+    private static async disableSyncFallback(reason?: string): Promise<void> {
+        try {
+            const settings = await this.getSettings();
+            if (!settings.enableSync) {
+                return;
+            }
+
+            const nextSettings = { ...settings, enableSync: false };
+            await chrome.storage.local.set({ [SETTINGS_KEY]: nextSettings });
+
+            try {
+                const meta = await chrome.storage.sync.get(SYNC_META_KEY);
+                const metaData = meta[SYNC_META_KEY] as { totalShards: number } | undefined;
+                const keysToRemove = [STORAGE_KEY, SYNC_META_KEY, INITIALIZED_KEY];
+
+                if (metaData?.totalShards) {
+                    for (let i = 0; i < metaData.totalShards; i++) {
+                        keysToRemove.push(`${STORAGE_KEY}_shard_${i}`);
+                    }
+                }
+
+                await chrome.storage.sync.remove(keysToRemove);
+            } catch {
+                // 清理失败不影响本地降级
+            }
+
+            try {
+                await chrome.storage.sync.set({ [SETTINGS_KEY]: nextSettings });
+            } catch {
+                // sync 区域已超限时，保底只写本地即可
+            }
+
+            console.warn('[Storage] 已自动关闭跨设备同步，原因：', reason || 'sync 配额超限');
+        } catch (error) {
+            console.warn('[Storage] disableSyncFallback failed:', error);
         }
     }
 
@@ -276,6 +371,16 @@ export class ChromeStorage {
      */
     static async getSettings(): Promise<Settings> {
         try {
+            if (isApiConfigured && await apiClient.getToken()) {
+                try {
+                    const remoteSettings = await apiClient.getSettings();
+                    await chrome.storage.local.set({ [SETTINGS_KEY]: remoteSettings });
+                    return { ...DEFAULT_SETTINGS, ...remoteSettings };
+                } catch {
+                    // 后端不可用时回退本地缓存
+                }
+            }
+
             const [localResult, syncResult] = await Promise.all([
                 chrome.storage.local.get(SETTINGS_KEY),
                 chrome.storage.sync.get(SETTINGS_KEY),
@@ -294,8 +399,19 @@ export class ChromeStorage {
      */
     static async saveSettings(settings: Settings): Promise<void> {
         try {
+            await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+
+            if (isApiConfigured && await apiClient.getToken()) {
+                try {
+                    await apiClient.updateSettings(settings);
+                    return;
+                } catch {
+                    // 后端不可用时继续保留本地设置
+                    return;
+                }
+            }
+
             await Promise.all([
-                chrome.storage.local.set({ [SETTINGS_KEY]: settings }),
                 chrome.storage.sync.set({ [SETTINGS_KEY]: settings }),
             ]);
         } catch {

@@ -1,1 +1,14 @@
-/// <reference types="vite/client" />`n`ndeclare module "*?raw" {`n  const src: string`n  export default src`n}
+/// <reference types="vite/client" />
+
+interface ImportMetaEnv {
+    readonly VITE_API_BASE_URL?: string;
+}
+
+interface ImportMeta {
+    readonly env: ImportMetaEnv;
+}
+
+declare module '*?raw' {
+    const src: string;
+    export default src;
+}

@@ -5,8 +5,10 @@ prompt.md
 dist/
 node_modules/
 
-# local zip packages
+# release artifacts
+releases/
 Prompt-Sidebar-*.zip
+BrowserPlugin-deploy.tar.gz
 
 # temporary scripts
 create_release.ps1
@@ -20,3 +22,8 @@ release_payload.json
 
 # logs
 *.log
+
+# python
+__pycache__/
+*.pyc
+*.pyo

@@ -1,10 +1,10 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import Sidebar from './Sidebar';
+import { AuthWrapper } from '../components/AuthWrapper';
 import './index.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <Sidebar />
+    <AuthWrapper />
   </React.StrictMode>,
 );

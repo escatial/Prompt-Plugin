@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { usePromptStore, useSettingsStore, ChromeStorage } from '../store';
+import { useAuthStore } from '../store/authStore';
+import { isApiConfigured } from '../lib/api';
 import { SearchInput } from '../components/SearchInput';
 import { PromptList } from '../components/PromptList';
 import { PromptFormModal } from '../components/PromptFormModal';
@@ -17,10 +19,29 @@ const sendToContent = async (payload: any) => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) return;
 
+    const tabUrl = tab.url || '';
+    const canInjectContentScript =
+        tabUrl.startsWith('http://') ||
+        tabUrl.startsWith('https://') ||
+        tabUrl.startsWith('file://');
+
+    if (!canInjectContentScript) {
+        return null;
+    }
+
     try {
         return await chrome.tabs.sendMessage(tab.id, payload);
     } catch (e) {
-        console.error('Failed to send message to content script', e);
+        const message = e instanceof Error ? e.message : String(e);
+        const isExpectedNoReceiver =
+            message.includes('Receiving end does not exist') ||
+            message.includes('Could not establish connection');
+
+        if (!isExpectedNoReceiver) {
+            console.warn('sendToContent failed unexpectedly', e);
+        }
+
+        return null;
     }
 };
 
@@ -38,9 +59,11 @@ const Sidebar: React.FC<SidebarProps> = () => {
     const [isFloating, setIsFloating] = useState<boolean>(false);
     const [isDragging, setIsDragging] = useState<boolean>(false);
     const [hasFocusedElement, setHasFocusedElement] = useState<boolean>(false);
+    const [showUserMenu, setShowUserMenu] = useState<boolean>(false);
     const startXRef = useRef<number>(0);
     const startWidthRef = useRef<number>(0);
     const listContainerRef = useRef<HTMLDivElement>(null);
+    const userMenuRef = useRef<HTMLDivElement>(null);
     const [listHeight, setListHeight] = useState<number>(400);
     
     const [showVariableModal, setShowVariableModal] = useState(false);
@@ -57,6 +80,7 @@ const Sidebar: React.FC<SidebarProps> = () => {
     
     const { isLoading, error, initialize, getFilteredPrompts, addPrompt, updatePrompt, deletePrompt, setPrompts } = usePromptStore();
     const { settings, initialize: initializeSettings, updateSettings } = useSettingsStore();
+    const { user, isAdmin, signOut } = useAuthStore();
     
     const filteredPrompts = getFilteredPrompts();
     const effectiveTheme = getTheme(settings.theme);
@@ -242,6 +266,21 @@ const Sidebar: React.FC<SidebarProps> = () => {
         const newBehavior = settings.sidebarBehavior === 'fixed' ? 'floating' : 'fixed';
         updateSettings({ sidebarBehavior: newBehavior });
     };
+
+    const handleSignOut = async () => {
+        await signOut();
+    };
+
+    // 点击外部关闭用户菜单
+    useEffect(() => {
+        const handleClickOutside = (event: MouseEvent) => {
+            if (userMenuRef.current && !userMenuRef.current.contains(event.target as Node)) {
+                setShowUserMenu(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+    }, []);
     
     const isDark = effectiveTheme === 'dark';
     
@@ -266,7 +305,7 @@ const Sidebar: React.FC<SidebarProps> = () => {
                         </p>
                     </div>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1" ref={userMenuRef}>
                     <button
                         onClick={() => chrome.runtime.openOptionsPage()}
                         className={`p-2 rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 ${isDark ? 'hover:bg-gray-700 text-gray-300' : 'hover:bg-gray-100 text-gray-600'}`}
@@ -308,6 +347,51 @@ const Sidebar: React.FC<SidebarProps> = () => {
                             </svg>
                         )}
                     </button>
+                    {/* 用户菜单按钮 */}
+                    <button
+                        onClick={() => setShowUserMenu(!showUserMenu)}
+                        className={`p-2 rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 ${isDark ? 'hover:bg-gray-700 text-gray-300' : 'hover:bg-gray-100 text-gray-600'}`}
+                        title="用户菜单"
+                        aria-label="打开用户菜单"
+                        tabIndex={0}
+                    >
+                        <div className="w-5 h-5 rounded-full bg-gradient-to-br from-green-400 to-blue-500 flex items-center justify-center text-white text-xs font-bold">
+                            {user?.name?.[0]?.toUpperCase() || 'U'}
+                        </div>
+                    </button>
+                    {/* 用户下拉菜单 */}
+                    {showUserMenu && (
+                        <div className={`absolute right-2 top-14 z-50 rounded-lg shadow-xl border min-w-[160px] ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}>
+                            <div className={`px-4 py-3 border-b ${isDark ? 'border-gray-700' : 'border-gray-200'}`}>
+                                <p className={`text-sm font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}>{user?.name}</p>
+                                <p className={`text-xs ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>{user?.email}</p>
+                                {isAdmin && (
+                                    <span className="inline-block mt-1 px-2 py-0.5 text-xs bg-purple-100 text-purple-800 rounded-full">管理员</span>
+                                )}
+                            </div>
+                            <div className="py-1">
+                                {isAdmin && (
+                                    <button
+                                        onClick={() => {
+                                            chrome.runtime.openOptionsPage();
+                                            setShowUserMenu(false);
+                                        }}
+                                        className={`w-full px-4 py-2 text-left text-sm transition-colors ${isDark ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-700 hover:bg-gray-100'}`}
+                                    >
+                                        管理员面板
+                                    </button>
+                                )}
+                                {isApiConfigured && (
+                                    <button
+                                        onClick={handleSignOut}
+                                        className={`w-full px-4 py-2 text-left text-sm transition-colors ${isDark ? 'text-red-400 hover:bg-gray-700' : 'text-red-600 hover:bg-gray-100'}`}
+                                    >
+                                        退出登录
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    )}
                 </div>
             </header>
             
