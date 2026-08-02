@@ -62,16 +62,16 @@ export class ChromeStorage {
                     const remotePrompts = await apiClient.listPrompts();
 
                     // 关键修复：
-                    // 1. 远程有数据：用远程覆盖本地
-                    // 2. 远程为空但本地有数据：保留本地，不覆盖（避免数据丢失）
-                    // 3. 远程和本地都有：合并去重（以本地创建时间最早的为准）
+                    // 不要用远程数据直接覆盖本地，否则会出现"用户刚编辑完成，store 又被远程旧数据回退"的问题。
+                    // 改为：把远端数据返回给上层（store），让 store 自己合并；本地缓存先不动。
+                    // 远程为空时也保留本地数据，避免丢数据。
                     if (remotePrompts.length > 0) {
-                        await chrome.storage.local.set({ [STORAGE_KEY]: remotePrompts });
+                        // 不写入本地，避免破坏本地未同步的修改
                         return remotePrompts;
                     }
 
                     if (localData.length > 0) {
-                        // 远程空本地有，保留本地，等用户手动同步
+                        // 远程空本地有，保留本地
                         return localData;
                     }
 
@@ -158,14 +158,20 @@ export class ChromeStorage {
         };
 
         try {
-            // 1. 本地保存（无限制）
-            await chrome.storage.local.set({ [STORAGE_KEY]: prompts });
+            // 1. 本地保存（无限制），使用抑制 onChanged 的写入，
+            //    避免后续 setPrompts 回调再次写入导致用户修改被覆盖
+            await ChromeStorage._setLocalPrompts(prompts);
 
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
-                    const remotePrompts = await apiClient.syncPrompts(prompts);
-                    await chrome.storage.local.set({ [STORAGE_KEY]: remotePrompts });
-                    result.totalSize = JSON.stringify(remotePrompts).length;
+                    // 关键修复：不要用 remotePrompts 再次覆盖本地。
+                    // 原因：
+                    // 1. 同步是"全删全建"，remotePrompts 与刚发出的 prompts 内容一致
+                    // 2. 再次 set 会触发 chrome.storage.onChanged，触发 setPrompts 的回调，
+                    //    而 setPrompts 内部又调 savePrompts，进入死循环
+                    // 3. 如果 syncPrompts 期间有并发，remotePrompts 可能比本地旧
+                    await apiClient.syncPrompts(prompts);
+                    result.totalSize = JSON.stringify(prompts).length;
                     return result;
                 } catch (error) {
                     result.success = false;
@@ -481,11 +487,34 @@ export class ChromeStorage {
                 }
             }
 
-            if (shardChanges.length > 0) {
-                // 重新加载所有分片
-                const newPrompts = await this.getPrompts();
-                callback({ prompts: newPrompts }, areaName);
+            if (shardChanges.length === 0) return;
+
+            // 关键修复：如果变化是在 sync 写入过程中产生的，则忽略回调，
+            // 避免我们自己写的本地存储变化触发 setPrompts，导致本地未保存的修改被覆盖。
+            if (areaName === 'local' && ChromeStorage._suppressLocalChange) {
+                return;
             }
+
+            // 重新加载所有分片
+            const newPrompts = await this.getPrompts();
+            callback({ prompts: newPrompts }, areaName);
         });
+    }
+
+    /**
+     * 内部标志：当我们自己写入本地时，跳过 onChanged 回调，
+     * 否则会因为 set 写入触发监听，进而把同一份数据再次写入（可能覆盖未保存的修改）。
+     */
+    private static _suppressLocalChange = false;
+    static async _setLocalPrompts(prompts: Prompt[]): Promise<void> {
+        ChromeStorage._suppressLocalChange = true;
+        try {
+            await chrome.storage.local.set({ [STORAGE_KEY]: prompts });
+        } finally {
+            // 在下一个 microtask 释放标志，确保 onChanged 已派发
+            queueMicrotask(() => {
+                ChromeStorage._suppressLocalChange = false;
+            });
+        }
     }
 }
