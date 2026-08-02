@@ -16,33 +16,23 @@ const MIN_WIDTH = 280;
 const MAX_WIDTH = 500;
 
 const sendToContent = async (payload: any) => {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) return;
-
-    const tabUrl = tab.url || '';
-    const canInjectContentScript =
-        tabUrl.startsWith('http://') ||
-        tabUrl.startsWith('https://') ||
-        tabUrl.startsWith('file://');
-
-    if (!canInjectContentScript) {
-        return null;
-    }
-
-    try {
-        return await chrome.tabs.sendMessage(tab.id, payload);
-    } catch (e) {
+    // 关键修复：sidepanel 上下文拿不到准确的 tabId，必须通过 background 中转
+    // sidepanel -> background.tabs.query -> content-script
+    return chrome.runtime.sendMessage({ type: 'FORWARD_TO_CONTENT', payload }).then((resp) => {
+        if (!resp || !resp.success) {
+            return null;
+        }
+        return resp.result;
+    }).catch((e) => {
         const message = e instanceof Error ? e.message : String(e);
         const isExpectedNoReceiver =
             message.includes('Receiving end does not exist') ||
             message.includes('Could not establish connection');
-
         if (!isExpectedNoReceiver) {
             console.warn('sendToContent failed unexpectedly', e);
         }
-
         return null;
-    }
+    });
 };
 
 const VARIABLE_PATTERN = /\{\{(\w+)\}\}/g;

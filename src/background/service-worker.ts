@@ -65,23 +65,54 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   console.log('[Prompt Sidebar] Message received:', message?.type);
 
   if (message?.type === 'OPEN_SIDEBAR') {
-    // 从 content-script 打开侧边栏
-    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
-      if (tabs[0]?.id) {
-        try {
-          await chrome.sidePanel.open({ tabId: tabs[0].id });
-          sendResponse({ success: true });
-        } catch (err) {
-          console.error('[Prompt Sidebar] Failed to open via message:', err);
-          sendResponse({ success: false, error: String(err) });
+    // 从 content-script 打开侧边栏：优先用 sender.tab.id（如果来自 content-script）
+    // 否则 fallback 到 tabs.query
+    const targetTabId = sender.tab?.id;
+    const tryOpen = async (tabId: number) => {
+      try {
+        await chrome.sidePanel.open({ tabId });
+        sendResponse({ success: true });
+      } catch (err) {
+        console.error('[Prompt Sidebar] Failed to open via message:', err);
+        sendResponse({ success: false, error: String(err) });
+      }
+    };
+
+    if (targetTabId !== undefined) {
+      tryOpen(targetTabId);
+    } else {
+      chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+        if (tabs[0]?.id) {
+          tryOpen(tabs[0].id);
+        } else {
+          sendResponse({ success: false, error: 'No active tab' });
         }
-      } else {
+      });
+    }
+    return true; // 异步响应
+  }
+
+  // 关键中转：sidepanel 拿不到对应的 tabId，必须通过 background 转发
+  // sidepanel -> background -> content-script (运行在真实 tab 里)
+  if (message?.type === 'FORWARD_TO_CONTENT') {
+    const { payload } = message;
+    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+      const tab = tabs[0];
+      if (!tab?.id) {
         sendResponse({ success: false, error: 'No active tab' });
+        return;
+      }
+      try {
+        const result = await chrome.tabs.sendMessage(tab.id, payload);
+        sendResponse({ success: true, result });
+      } catch (err) {
+        sendResponse({ success: false, error: String(err) });
       }
     });
     return true; // 异步响应
   }
 
+  // 兼容旧路径
   if (message?.type === 'SEND_TO_CONTENT' && sender.tab?.id) {
     chrome.tabs.sendMessage(sender.tab.id, message.payload, sendResponse);
     return true;

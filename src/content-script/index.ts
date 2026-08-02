@@ -1,6 +1,35 @@
 let lastFocusedElement: HTMLElement | null = null;
 let floatingBall: HTMLDivElement | null = null;
 let isFloatingBallVisible = false;
+let isFloatingBallEnabled = true;
+
+// 读取 settings.enableFloatingBall
+const loadFloatingBallEnabled = async () => {
+  try {
+    const result = await chrome.storage.local.get('prompt-sidebar-settings');
+    const settings = result['prompt-sidebar-settings'] as { enableFloatingBall?: boolean } | undefined;
+    if (settings?.enableFloatingBall === false) {
+      isFloatingBallEnabled = false;
+    } else {
+      isFloatingBallEnabled = true;
+    }
+  } catch {
+    isFloatingBallEnabled = true; // 默认开启
+  }
+};
+
+loadFloatingBallEnabled();
+
+// 监听 settings 变化
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes['prompt-sidebar-settings']) {
+    const newSettings = changes['prompt-sidebar-settings'].newValue as { enableFloatingBall?: boolean } | undefined;
+    isFloatingBallEnabled = newSettings?.enableFloatingBall !== false;
+    if (!isFloatingBallEnabled) {
+      hideFloatingBall();
+    }
+  }
+});
 
 const isEditableElement = (element: HTMLElement): boolean => {
   const tagName = element.tagName.toLowerCase();
@@ -187,13 +216,14 @@ const createFloatingBall = () => {
 };
 
 const showFloatingBall = () => {
+  if (!isFloatingBallEnabled) return;
   if (isFloatingBallVisible) return;
-  
+
   if (!floatingBall) {
     floatingBall = createFloatingBall();
     document.body.appendChild(floatingBall);
   }
-  
+
   floatingBall.style.opacity = '1';
   floatingBall.style.pointerEvents = 'auto';
   isFloatingBallVisible = true;
