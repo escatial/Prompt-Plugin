@@ -1,8 +1,8 @@
 """
 一键初始化脚本：连接数据库、建表、创建管理员
 用法（在 backend 目录下执行）：
-    DATABASE_URL='mysql+pymysql://prompt_sidebar:anyi19980409@127.0.0.1:3306/prompt_sidebar?charset=utf8mb4' \
-    python -m scripts.bootstrap
+    DATABASE_URL='mysql+pymysql://USER:PASSWORD@127.0.0.1:3306/DATABASE?charset=utf8mb4' \
+    python -m scripts.bootstrap --account ADMIN_ACCOUNT --password ADMIN_PASSWORD
 """
 
 import argparse
@@ -14,16 +14,10 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
-DEFAULT_DATABASE_URL = (
-    "mysql+pymysql://prompt_sidebar:anyi19980409@127.0.0.1:3306/"
-    "prompt_sidebar?charset=utf8mb4"
-)
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="一键建表 + 初始化管理员账号")
-    parser.add_argument("--account", default="18419164118", help="管理员账号")
-    parser.add_argument("--password", default="anyi19980409", help="管理员密码")
+    parser.add_argument("--account", required=True, help="管理员账号")
+    parser.add_argument("--password", required=True, help="管理员密码")
     parser.add_argument("--name", default="管理员", help="管理员姓名")
     return parser.parse_args()
 
@@ -31,8 +25,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    database_url = os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
-    print(f"[bootstrap] DATABASE_URL = {database_url}")
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("必须通过环境变量提供 DATABASE_URL")
 
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker

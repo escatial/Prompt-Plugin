@@ -8,7 +8,14 @@ export const AuthWrapper: React.FC = () => {
 
     useEffect(() => {
         refreshUser();
-    }, []);
+        const listener = (changes: { [key: string]: chrome.storage.StorageChange }, areaName: string) => {
+            if (areaName === 'local' && changes['prompt-sidebar-api-token']?.newValue === undefined) {
+                refreshUser();
+            }
+        };
+        chrome.storage.onChanged.addListener(listener);
+        return () => chrome.storage.onChanged.removeListener(listener);
+    }, [refreshUser]);
 
     if (isLoading) {
         return (

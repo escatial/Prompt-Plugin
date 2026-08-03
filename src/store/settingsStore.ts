@@ -16,11 +16,6 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         saveToStorage(newSettings);
     },
 
-    resetSettings: () => {
-        set({ settings: DEFAULT_SETTINGS });
-        saveToStorage(DEFAULT_SETTINGS);
-    },
-
     addToBlacklist: (url) => {
         const { settings } = get();
         if (!settings.blacklist.includes(url)) {

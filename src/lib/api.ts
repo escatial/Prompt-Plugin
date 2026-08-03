@@ -65,6 +65,9 @@ const apiRequest = async <T>(path: string, init: RequestInit = {}, requireAuth =
 
     const data = await readJsonSafely(response);
     if (!response.ok) {
+        if (response.status === 401) {
+            await clearToken();
+        }
         throw new Error(data?.detail || `请求失败: ${response.status}`);
     }
 

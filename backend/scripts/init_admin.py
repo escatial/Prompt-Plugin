@@ -1,7 +1,7 @@
 """
 初始化管理员账号脚本
 用法（在 backend 目录下执行）：
-    python -m scripts.init_admin --account 18419164118 --password anyi19980409 --name 管理员
+    python -m scripts.init_admin --account 管理员账号 --password 安全密码 --name 管理员
 """
 
 import argparse

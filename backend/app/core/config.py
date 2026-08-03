@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +28,15 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self):
+        if self.app_env.lower() == "production":
+            if self.jwt_secret_key in {"change-me", "CHANGE_ME_TO_A_LONG_RANDOM_STRING"}:
+                raise ValueError("生产环境必须配置安全的 JWT_SECRET_KEY")
+            if "root:password@" in self.database_url:
+                raise ValueError("生产环境必须配置安全的 DATABASE_URL")
+        return self
 
     @property
     def cors_origins(self) -> list[str]:

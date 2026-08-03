@@ -36,6 +36,7 @@ export interface PromptStoreActions {
     getAllCategories: () => CategoryInfo[];
     getAllTags: () => TagInfo[];
     setPrompts: (prompts: Prompt[]) => void;
+    replacePrompts: (prompts: Prompt[]) => void;
     addPrompt: (prompt: Omit<Prompt, 'id' | 'createdAt' | 'updatedAt'>) => void;
     updatePrompt: (id: string, updates: Partial<Omit<Prompt, 'id' | 'createdAt'>>) => void;
     deletePrompt: (id: string) => void;
@@ -69,7 +70,7 @@ export interface Settings {
     hotkey: HotkeyConfig;
     blacklist: string[];
     enableFloatingBall: boolean;
-    enableSync: boolean; // 新增：是否启用跨设备同步
+    enableSync: boolean;
 }
 
 export interface SettingsStoreState {
@@ -79,20 +80,12 @@ export interface SettingsStoreState {
 
 export interface SettingsStoreActions {
     updateSettings: (updates: Partial<Settings>) => void;
-    resetSettings: () => void;
     addToBlacklist: (url: string) => void;
     removeFromBlacklist: (url: string) => void;
     initialize: () => Promise<void>;
 }
 
 export type SettingsStore = SettingsStoreState & SettingsStoreActions;
-
-export interface ExportData {
-    version: string;
-    exportDate: string;
-    prompts: Prompt[];
-    settings: Settings;
-}
 
 // 用户认证相关类型
 export type UserRole = 'admin' | 'user';

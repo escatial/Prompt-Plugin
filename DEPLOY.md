@@ -11,7 +11,7 @@
 - 数据库名：`prompt_sidebar`（项目名沿用）
 - API 暴露路径：`https://anyispace.top/browserplugin/prompt/api/`
 - systemd 服务名：`prompt-sidebar`
-- 管理员账号：`18419164118` / `anyi19980409`
+- 管理员账号：部署时自行设置
 
 ---
 
@@ -121,10 +121,10 @@ openssl rand -hex 32
 cd /www/wwwroot/anyispace.top/browserplugin/prompt
 source backend/venv/bin/activate
 cd backend
-python -m scripts.init_admin --account 18419164118 --password anyi19980409 --name 管理员
+python -m scripts.init_admin --account 管理员账号 --password 安全密码 --name 管理员
 ```
 
-预期：`已创建管理员账号：18419164118`。
+预期：显示管理员账号创建成功。
 
 ---
 
@@ -278,7 +278,7 @@ cd d:\code\个人开发项目\202606\BrowserPlugin
 npm run package
 ```
 
-新包：`releases\Prompt-Sidebar-v0.2.0.zip`。
+新包：`releases\Prompt-Sidebar-v2.0.0.zip`。
 
 ---
 
@@ -288,9 +288,7 @@ npm run package
 2. Chrome → `chrome://extensions` → 打开开发者模式
 3. 加载已解压的扩展程序 → 选择解压目录
 4. 点扩展图标 → 打开侧边栏
-5. 登录页输入：
-   - 账号：`18419164118`
-   - 密码：`anyi19980409`
+5. 使用初始化时设置的管理员账号和密码登录
 
 ---
 
@@ -322,7 +320,7 @@ SELECT email, role FROM users;
 
 预期：
 - `total` = 你本地的提示词条数
-- `email` = `18419164118`，`role` = `admin`
+- 管理员账号对应的 `role` = `admin`
 
 ---
 
@@ -335,7 +333,7 @@ SELECT email, role FROM users;
 | API 路径 | `https://anyispace.top/browserplugin/prompt/api/` |
 | 后端端口 | `127.0.0.1:8010` |
 | 数据库 | `prompt_sidebar` |
-| 管理员 | `18419164118` / `anyi19980409` |
+| 管理员 | 部署时自行设置 |
 | systemd 服务 | `prompt-sidebar` |
 | 后端日志 | `/www/wwwroot/anyispace.top/browserplugin/prompt/backend/uvicorn.log` |
 | 错误日志 | `/www/wwwroot/anyispace.top/browserplugin/prompt/backend/uvicorn.err` |

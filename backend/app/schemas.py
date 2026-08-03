@@ -1,6 +1,18 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+BCRYPT_MAX_BYTES = 72
+
+
+class PasswordPayload(BaseModel):
+    @field_validator("password", check_fields=False)
+    @classmethod
+    def validate_password_bytes(cls, password: str | None) -> str | None:
+        if password is not None and len(password.encode("utf-8")) > BCRYPT_MAX_BYTES:
+            raise ValueError("密码不能超过 72 个 UTF-8 字节")
+        return password
 
 
 class TokenResponse(BaseModel):
@@ -53,21 +65,21 @@ class UserRequestBase(BaseModel):
     created_at: datetime
 
 
-class RegisterPayload(BaseModel):
+class RegisterPayload(PasswordPayload):
     email: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=6, max_length=128)
     name: str = Field(min_length=1, max_length=100)
     reason: str | None = None
 
 
-class RequestAccessPayload(BaseModel):
+class RequestAccessPayload(PasswordPayload):
     email: str = Field(min_length=3, max_length=64)
     name: str = Field(min_length=1, max_length=100)
     reason: str | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)
 
 
-class LoginPayload(BaseModel):
+class LoginPayload(PasswordPayload):
     email: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=6, max_length=128)
 
@@ -108,6 +120,14 @@ class PromptResponse(BaseModel):
 
 class SyncPromptsPayload(BaseModel):
     prompts: list[PromptPayload]
+
+    @field_validator("prompts")
+    @classmethod
+    def validate_unique_prompt_ids(cls, prompts: list[PromptPayload]) -> list[PromptPayload]:
+        prompt_ids = [prompt.id for prompt in prompts if prompt.id]
+        if len(prompt_ids) != len(set(prompt_ids)):
+            raise ValueError("同一次同步中不能包含重复的提示词 ID")
+        return prompts
 
 
 class BootstrapResponse(BaseModel):

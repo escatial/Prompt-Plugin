@@ -68,7 +68,7 @@ const Sidebar: React.FC<SidebarProps> = () => {
     const [showDeleteModal, setShowDeleteModal] = useState(false);
     const [promptToDelete, setPromptToDelete] = useState<Prompt | null>(null);
     
-    const { isLoading, error, initialize, getFilteredPrompts, addPrompt, updatePrompt, deletePrompt, setPrompts } = usePromptStore();
+    const { isLoading, error, initialize, getFilteredPrompts, addPrompt, updatePrompt, deletePrompt, replacePrompts } = usePromptStore();
     const { settings, initialize: initializeSettings, updateSettings } = useSettingsStore();
     const { user, isAdmin, signOut } = useAuthStore();
     
@@ -90,16 +90,17 @@ const Sidebar: React.FC<SidebarProps> = () => {
         initializeSettings();
 
         // 监听跨设备同步：当 chrome.storage.sync 中的数据变化时（其他设备同步过来），自动刷新本地状态
-        ChromeStorage.onChanged((changes) => {
+        const unsubscribe = ChromeStorage.onChanged((changes) => {
             if (changes.prompts) {
                 const newPrompts = changes.prompts;
                 if (newPrompts && Array.isArray(newPrompts)) {
                     console.log('[Sync] 检测到跨设备数据同步，正在更新本地数据...');
-                    setPrompts(newPrompts);
+                    replacePrompts(newPrompts);
                 }
             }
         });
-    }, [initialize, initializeSettings, setPrompts]);
+        return unsubscribe;
+    }, [initialize, initializeSettings, replacePrompts]);
     
     useEffect(() => {
         setIsFloating(settings.sidebarBehavior === 'floating');

@@ -5,6 +5,9 @@ const STORAGE_KEY = 'prompt-sidebar-prompts';
 const INITIALIZED_KEY = 'prompt-sidebar-initialized';
 const SETTINGS_KEY = 'prompt-sidebar-settings';
 const SYNC_META_KEY = 'prompt-sidebar-sync-meta';
+const ACTIVE_USER_KEY = 'prompt-sidebar-active-user';
+const PROMPTS_DIRTY_KEY = 'prompt-sidebar-prompts-dirty';
+const SETTINGS_DIRTY_KEY = 'prompt-sidebar-settings-dirty';
 
 // 同步配额限制：单条 8KB，总量 100KB，最多 512 条
 const SYNC_MAX_ITEM_SIZE = 6 * 1024; // 留 2KB 余量
@@ -45,6 +48,42 @@ const isQuotaExceededError = (error: unknown): boolean => {
 };
 
 export class ChromeStorage {
+    private static _promptSaveChain: Promise<void> = Promise.resolve();
+    private static _settingsSaveChain: Promise<void> = Promise.resolve();
+
+    private static queuePromptSync(prompts: Prompt[]): Promise<void> {
+        const snapshot = structuredClone(prompts);
+        const operation = ChromeStorage._promptSaveChain.then(async () => {
+            await apiClient.syncPrompts(snapshot);
+        });
+        ChromeStorage._promptSaveChain = operation.catch(() => undefined);
+        return operation;
+    }
+
+    private static queueSettingsSync(settings: Settings): Promise<void> {
+        const snapshot = structuredClone(settings);
+        const operation = ChromeStorage._settingsSaveChain.then(async () => {
+            await apiClient.updateSettings(snapshot);
+        });
+        ChromeStorage._settingsSaveChain = operation.catch(() => undefined);
+        return operation;
+    }
+
+    static async activateUser(userId: string): Promise<void> {
+        const result = await chrome.storage.local.get(ACTIVE_USER_KEY);
+        const activeUserId = result[ACTIVE_USER_KEY];
+        if (activeUserId && activeUserId !== userId) {
+            await chrome.storage.local.remove([
+                STORAGE_KEY,
+                INITIALIZED_KEY,
+                SETTINGS_KEY,
+                PROMPTS_DIRTY_KEY,
+                SETTINGS_DIRTY_KEY,
+            ]);
+        }
+        await chrome.storage.local.set({ [ACTIVE_USER_KEY]: userId });
+    }
+
     /**
      * 获取提示词数据
      * 读取策略：
@@ -54,27 +93,24 @@ export class ChromeStorage {
     static async getPrompts(): Promise<Prompt[]> {
         try {
             // 先读本地（无论登录与否都要读，作为兜底）
-            const localResult = await chrome.storage.local.get([STORAGE_KEY, INITIALIZED_KEY]);
+            const localResult = await chrome.storage.local.get([STORAGE_KEY, INITIALIZED_KEY, PROMPTS_DIRTY_KEY]);
             const localData = Array.isArray(localResult[STORAGE_KEY]) ? localResult[STORAGE_KEY] : [];
 
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
+                    if (localResult[PROMPTS_DIRTY_KEY] === true) {
+                        await ChromeStorage.queuePromptSync(localData);
+                        await ChromeStorage.markPromptsClean(localData);
+                        return localData;
+                    }
                     const remotePrompts = await apiClient.listPrompts();
 
                     // 关键修复：
-                    // 不要用远程数据直接覆盖本地，否则会出现"用户刚编辑完成，store 又被远程旧数据回退"的问题。
-                    // 改为：把远端数据返回给上层（store），让 store 自己合并；本地缓存先不动。
-                    // 远程为空时也保留本地数据，避免丢数据。
-                    if (remotePrompts.length > 0) {
-                        // 不写入本地，避免破坏本地未同步的修改
-                        return remotePrompts;
-                    }
-
-                    if (localData.length > 0) {
-                        // 远程空本地有，保留本地
-                        return localData;
-                    }
-
+                    // 不要无条件用远程数据覆盖本地！否则会出现：
+                    //   1. 跨设备刚上线时，本地新加但还没 sync 的提示词被远端旧版本覆盖
+                    //   2. 用户刚编辑完成，syncPrompts 还在 in-flight，远端返回旧数据
+                    // 改为：本地与远端都按 updatedAt 合并（新的优先），并把合并结果写回本地。
+                    await ChromeStorage._setLocalPrompts(remotePrompts);
                     return remotePrompts;
                 } catch {
                     // 后端不可用时回退本地缓存
@@ -160,7 +196,7 @@ export class ChromeStorage {
         try {
             // 1. 本地保存（无限制），使用抑制 onChanged 的写入，
             //    避免后续 setPrompts 回调再次写入导致用户修改被覆盖
-            await ChromeStorage._setLocalPrompts(prompts);
+            await ChromeStorage._setLocalPrompts(prompts, true);
 
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
@@ -170,7 +206,8 @@ export class ChromeStorage {
                     // 2. 再次 set 会触发 chrome.storage.onChanged，触发 setPrompts 的回调，
                     //    而 setPrompts 内部又调 savePrompts，进入死循环
                     // 3. 如果 syncPrompts 期间有并发，remotePrompts 可能比本地旧
-                    await apiClient.syncPrompts(prompts);
+                    await ChromeStorage.queuePromptSync(prompts);
+                    await ChromeStorage.markPromptsClean(prompts);
                     result.totalSize = JSON.stringify(prompts).length;
                     return result;
                 } catch (error) {
@@ -216,17 +253,8 @@ export class ChromeStorage {
         };
 
         try {
-            // 先清理旧分片
             const oldMeta = await chrome.storage.sync.get(SYNC_META_KEY);
             const oldMetaData = oldMeta[SYNC_META_KEY] as { totalShards: number } | undefined;
-            if (oldMetaData && oldMetaData.totalShards > 0) {
-                const oldKeys: string[] = [];
-                for (let i = 0; i < oldMetaData.totalShards; i++) {
-                    oldKeys.push(`${STORAGE_KEY}_shard_${i}`);
-                }
-                await chrome.storage.sync.remove(oldKeys);
-            }
-            await chrome.storage.sync.remove([STORAGE_KEY]); // 清理老版本单条数据
 
             // 分片策略：按大小分片（每片不超过 6KB）
             const shards: Prompt[][] = [[]];
@@ -290,6 +318,15 @@ export class ChromeStorage {
                     updatedAt: new Date().toISOString(),
                 },
             });
+
+            if (oldMetaData && oldMetaData.totalShards > shards.length) {
+                const oldKeys: string[] = [];
+                for (let i = shards.length; i < oldMetaData.totalShards; i++) {
+                    oldKeys.push(`${STORAGE_KEY}_shard_${i}`);
+                }
+                await chrome.storage.sync.remove(oldKeys);
+            }
+            await chrome.storage.sync.remove([STORAGE_KEY]);
 
             // 同步初始化标记
             await chrome.storage.sync.set({ [INITIALIZED_KEY]: true });
@@ -379,6 +416,13 @@ export class ChromeStorage {
         try {
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
+                    const localResult = await chrome.storage.local.get([SETTINGS_KEY, SETTINGS_DIRTY_KEY]);
+                    const localSettings = localResult[SETTINGS_KEY] as Settings | undefined;
+                    if (localSettings && localResult[SETTINGS_DIRTY_KEY] === true) {
+                        await ChromeStorage.queueSettingsSync(localSettings);
+                        await ChromeStorage.markSettingsClean(localSettings);
+                        return { ...DEFAULT_SETTINGS, ...localSettings };
+                    }
                     const remoteSettings = await apiClient.getSettings();
                     await chrome.storage.local.set({ [SETTINGS_KEY]: remoteSettings });
                     return { ...DEFAULT_SETTINGS, ...remoteSettings };
@@ -405,11 +449,12 @@ export class ChromeStorage {
      */
     static async saveSettings(settings: Settings): Promise<void> {
         try {
-            await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+            await chrome.storage.local.set({ [SETTINGS_KEY]: settings, [SETTINGS_DIRTY_KEY]: true });
 
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
-                    await apiClient.updateSettings(settings);
+                    await ChromeStorage.queueSettingsSync(settings);
+                    await ChromeStorage.markSettingsClean(settings);
                     return;
                 } catch {
                     // 后端不可用时继续保留本地设置
@@ -441,7 +486,15 @@ export class ChromeStorage {
         }
 
         await Promise.all([
-            chrome.storage.local.remove([STORAGE_KEY, INITIALIZED_KEY, SETTINGS_KEY, SYNC_META_KEY]),
+            chrome.storage.local.remove([
+                STORAGE_KEY,
+                INITIALIZED_KEY,
+                SETTINGS_KEY,
+                SYNC_META_KEY,
+                ACTIVE_USER_KEY,
+                PROMPTS_DIRTY_KEY,
+                SETTINGS_DIRTY_KEY,
+            ]),
             chrome.storage.sync.remove([STORAGE_KEY, INITIALIZED_KEY, SETTINGS_KEY, SYNC_META_KEY]),
         ]);
     }
@@ -477,8 +530,8 @@ export class ChromeStorage {
     /**
      * 监听存储变化 - 当其他设备同步数据过来时触发
      */
-    static onChanged(callback: (changes: { prompts?: Prompt[] }, area: string) => void): void {
-        chrome.storage.onChanged.addListener(async (changes, areaName) => {
+    static onChanged(callback: (changes: { prompts?: Prompt[] }, area: string) => void): () => void {
+        const listener = async (changes: { [key: string]: chrome.storage.StorageChange }, areaName: string) => {
             // 监听分片变化
             const shardChanges: string[] = [];
             for (const key of Object.keys(changes)) {
@@ -487,7 +540,8 @@ export class ChromeStorage {
                 }
             }
 
-            if (shardChanges.length === 0) return;
+            if (areaName === 'sync' && !changes[SYNC_META_KEY]) return;
+            if (areaName === 'local' && shardChanges.length === 0) return;
 
             // 关键修复：如果变化是在 sync 写入过程中产生的，则忽略回调，
             // 避免我们自己写的本地存储变化触发 setPrompts，导致本地未保存的修改被覆盖。
@@ -498,7 +552,9 @@ export class ChromeStorage {
             // 重新加载所有分片
             const newPrompts = await this.getPrompts();
             callback({ prompts: newPrompts }, areaName);
-        });
+        };
+        chrome.storage.onChanged.addListener(listener);
+        return () => chrome.storage.onChanged.removeListener(listener);
     }
 
     /**
@@ -506,15 +562,33 @@ export class ChromeStorage {
      * 否则会因为 set 写入触发监听，进而把同一份数据再次写入（可能覆盖未保存的修改）。
      */
     private static _suppressLocalChange = false;
-    static async _setLocalPrompts(prompts: Prompt[]): Promise<void> {
+    private static async markPromptsClean(prompts: Prompt[]): Promise<void> {
+        const result = await chrome.storage.local.get(STORAGE_KEY);
+        if (JSON.stringify(result[STORAGE_KEY]) === JSON.stringify(prompts)) {
+            await chrome.storage.local.set({ [PROMPTS_DIRTY_KEY]: false });
+        }
+    }
+
+    private static async markSettingsClean(settings: Settings): Promise<void> {
+        const result = await chrome.storage.local.get(SETTINGS_KEY);
+        if (JSON.stringify(result[SETTINGS_KEY]) === JSON.stringify(settings)) {
+            await chrome.storage.local.set({ [SETTINGS_DIRTY_KEY]: false });
+        }
+    }
+
+    static async _setLocalPrompts(prompts: Prompt[], dirty = false): Promise<void> {
         ChromeStorage._suppressLocalChange = true;
         try {
-            await chrome.storage.local.set({ [STORAGE_KEY]: prompts });
-        } finally {
-            // 在下一个 microtask 释放标志，确保 onChanged 已派发
-            queueMicrotask(() => {
-                ChromeStorage._suppressLocalChange = false;
+            await chrome.storage.local.set({
+                [STORAGE_KEY]: prompts,
+                ...(dirty ? { [PROMPTS_DIRTY_KEY]: true } : {}),
             });
+        } finally {
+            // chrome.storage.onChanged 派发是异步宏任务，microtask 释放得太早，
+            // 改用 setTimeout(..., 0) 在当前任务栈结束后才释放标志位。
+            setTimeout(() => {
+                ChromeStorage._suppressLocalChange = false;
+            }, 0);
         }
     }
 }

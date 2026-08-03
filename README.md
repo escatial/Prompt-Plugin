@@ -1,126 +1,158 @@
 # Prompt Sidebar
 
-Prompt Sidebar 是一款轻量级、高效率的浏览器扩展（Chrome Extension），旨在帮助用户在浏览器右侧以常驻侧边栏或快捷唤出的方式，集中管理和使用各种提示词（Prompt）。通过智能识别当前网页的文本框，用户可以实现一键应用提示词，彻底告别繁琐的“复制-粘贴”流程。
+Prompt Sidebar 是一个基于 Chrome Manifest V3 的提示词管理扩展。它在浏览器侧边栏中管理提示词，并可将提示词直接写入当前网页的输入框。
 
----
+当前版本：**v2.0.0**
 
-## ✨ 核心功能介绍
+## 主要功能
 
-- **🚀 即时调用与一键填入**：无需离开当前页面，一键呼出侧边栏。智能识别当前网页聚焦的文本框，点击“应用”即可自动填入提示词。
-- **📚 提示词高效管理**：支持提示词的新增、编辑、删除和收藏；内置支持按分类、标签进行横向胶囊筛选；通过搜索框实时检索（标题、内容、标签）。
-- **📱 现代且丝滑的 UI 体验**：采用手风琴式（动态展开）阅读模式，点击卡片原地展开全文；内置虚拟滚动，轻松支撑 1000+ 条目而不卡顿。
-- **☁️ 跨设备账号同步**：基于 Chrome Storage Sync，只需登录 Google 账号即可在多台设备间自动同步个人提示词库。
-- **⚙️ 丰富的个性化设置**：支持自定义全局快捷键（默认 `Alt+Q`）、上下文悬浮球开关、黑名单网站配置，以及全量数据的 JSON 导入/导出备份。
+- 提示词新增、编辑、删除、收藏、分类、标签和全文搜索
+- 浏览器侧边栏、悬浮球和 `Alt+Shift+P` 快捷键唤出
+- 将提示词直接填入 `input`、`textarea` 和可编辑区域
+- 支持 `{{变量名}}` 形式的提示词变量
+- Markdown 格式导入和导出
+- FastAPI + MySQL 账号体系和数据库同步
+- 管理员审批注册申请、管理用户与账号状态
+- 后端不可用时保留本地数据，恢复连接后继续同步
 
----
+## 技术栈
 
-## 📦 下载与安装 (供普通用户)
+### 浏览器扩展
 
-您可以直接从 GitHub Releases 下载打包好的压缩包并加载到浏览器中，无需配置开发环境：
+- React 18
+- TypeScript
+- Vite
+- Tailwind CSS
+- Zustand
+- Chrome Manifest V3
 
-1. 访问本项目的 **[Releases 页面](https://github.com/escatial/Prompt-Plugin/releases)**。
-2. 下载最新版本的 `Prompt-Sidebar-vX.X.X.zip` 压缩包并解压到一个您常用的文件夹中。
-3. 打开 Chrome 或 Edge 浏览器的扩展程序管理页面：
-   - Chrome: 在地址栏输入 `chrome://extensions/`
-   - Edge: 在地址栏输入 `edge://extensions/`
-4. 开启页面右上角或左下角的 **开发者模式**。
-5. 点击 **加载已解压的扩展程序** 按钮。
-6. 选择您刚刚解压出来的文件夹，即可完成安装并开始使用！
+### 后端
 
----
+- FastAPI
+- SQLAlchemy
+- MySQL
+- JWT
+- Gunicorn + Uvicorn Worker
 
-## 🛠 开发与运行环境要求
+## 安装扩展
 
-### 开发环境依赖
+1. 在 [Releases](https://github.com/escatial/Prompt-Plugin/releases) 下载最新的 `Prompt-Sidebar-vX.X.X.zip`。
+2. 将 ZIP 解压到固定目录。
+3. 打开 `chrome://extensions/`。
+4. 开启“开发者模式”。
+5. 点击“加载已解压的扩展程序”。
+6. 选择包含 `manifest.json` 的解压目录。
+7. 安装或更新后刷新需要使用扩展的网页。
 
-- **Node.js**: v18.0.0 或更高版本
-- **包管理器**: npm (v9+) 或 pnpm
-- **开发工具**: 推荐使用 VS Code (配置 TypeScript、Tailwind CSS 和 ESLint 插件)
+## Markdown 数据格式
 
-### 运行环境要求
+导入和导出统一使用 Markdown：
 
-- **浏览器**: Google Chrome (v100+) 或 Microsoft Edge (v100+)
-- **扩展规范**: Manifest V3
+```markdown
+# 分类名称
 
----
+## 提示词标题
 
-## 🚀 项目部署与启动指引
+提示词正文
+```
 
-### 1. 本地开发运行
+一个分类下可以包含多个二级标题，每个二级标题及其正文会转换为一条提示词。
 
-1. 克隆或下载本项目到本地。
-2. 在项目根目录下打开终端，安装依赖：
-   ```bash
-   npm install
-   ```
-3. 启动开发服务器（支持热更新）：
-   ```bash
-   npm run dev
-   ```
-4. 加载到浏览器：
-   - 打开 Chrome 的扩展程序页面 (`chrome://extensions/`)
-   - 开启右上角的 **开发者模式**
-   - 点击 **加载已解压的扩展程序**，选择项目根目录下的 `dist` 文件夹。
+## 本地开发
 
-### 2. 生产环境构建
+### 前端
 
-1. 运行构建命令：
-   ```bash
-   npm run build
-   ```
-2. 构建完成后，`dist` 目录即为可分发的扩展程序包。
-3. 按照上述步骤将 `dist` 文件夹加载到浏览器中即可使用。
+```bash
+npm install
+npm run dev
+```
 
----
+生产构建：
 
-## 📂 项目目录结构解析
+```bash
+npm run build
+```
+
+生成 Release ZIP：
+
+```bash
+npm run package
+```
+
+构建输出位于 `dist/`，发布包位于 `releases/`。
+
+### 后端
+
+复制配置模板：
+
+```bash
+cp backend/.env.example backend/.env
+```
+
+配置 `DATABASE_URL` 和 `JWT_SECRET_KEY` 后安装依赖：
+
+```bash
+python -m pip install -r backend/requirements.txt
+python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8010 --reload
+```
+
+健康检查：
+
+```bash
+curl http://127.0.0.1:8010/health
+```
+
+## 生产部署
+
+生产环境采用 FastAPI + MySQL + systemd + Nginx。完整步骤参见 [DEPLOY.md](DEPLOY.md)。
+
+部署时必须遵守以下要求：
+
+- 使用 `.env` 保存数据库连接和 JWT 密钥
+- 不得提交或上传真实 `.env`
+- 更新后端前先备份数据库和服务器 `.env`
+- 更新版本时不要重复执行管理员初始化脚本
+- 后端端口仅监听本机，通过 Nginx 提供外部 API
+
+## 项目结构
 
 ```text
 BrowserPlugin/
-├── dist/                  # 构建输出目录（直接加载到浏览器的目标文件夹）
-├── src/                   # 源代码目录
-│   ├── assets/            # 静态资源（图标等）
-│   ├── background/        # 后台 Service Worker 脚本
-│   ├── components/        # React 可复用组件（卡片、列表、搜索框等）
-│   ├── content-script/    # 内容脚本（注入到网页中，负责文本框识别与写入）
-│   ├── options/           # 设置页面（独立选项页）
-│   ├── sidepanel/         # 侧边栏页面（核心 UI）
-│   ├── store/             # Zustand 状态管理与数据持久化逻辑
-│   │   ├── promptStore.ts   # 提示词状态管理
-│   │   ├── settingsStore.ts # 偏好设置状态管理
-│   │   ├── storage.ts       # Chrome Storage 底层封装
-│   │   └── parseMarkdown.ts # Markdown 提示词文件解析器
-│   └── vite-env.d.ts      # Vite 类型声明
-├── manifest.json          # Chrome 扩展配置文件 (Manifest V3)
-├── package.json           # 项目依赖与脚本配置
-├── tailwind.config.js     # Tailwind CSS 配置文件
-├── tsconfig.json          # TypeScript 配置文件
-└── vite.config.ts         # Vite 构建配置文件
+├── backend/                  # FastAPI 后端
+│   ├── app/                  # API、模型、配置与认证
+│   ├── scripts/              # 初始化脚本
+│   └── tests/                # 后端回归测试
+├── scripts/                  # 扩展打包脚本
+├── src/
+│   ├── background/           # Service Worker
+│   ├── components/           # React 组件
+│   ├── content-script/       # 网页输入框识别与填充
+│   ├── lib/                  # API 与 Markdown 导入
+│   ├── options/              # 设置和管理员页面
+│   ├── sidepanel/            # 侧边栏
+│   └── store/                # Zustand 与存储同步
+├── manifest.json
+├── package.json
+└── DEPLOY.md
 ```
 
----
+## v2.0.0 重点更新
 
-## 🧩 核心代码模块说明
+- 后端迁移为 FastAPI + MySQL，使用数据库进行账号和提示词同步
+- 新增管理员审批制用户体系和用户管理面板
+- 修复提示词编辑回退、删除复活和同步请求乱序问题
+- 修复悬浮球无法打开侧边栏和提示词无法写入聊天框的问题
+- 移除 Chrome Storage Sync 配置入口
+- 导入和导出统一为 Markdown
+- 移除“重载内置提示词”和“重置所有设置”入口
+- 加强 JWT、密码长度、环境变量和账号切换数据隔离
 
-1. **`src/sidepanel` (侧边栏 UI)**：扩展的核心界面，基于 React 构建。负责渲染提示词列表、搜索框、分类胶囊栏，并处理卡片的手风琴式展开及按钮交互。
-2. **`src/content-script` (网页注入脚本)**：自动注入到所有匹配的网页中。监听页面的 `focus` 事件以锁定当前活跃的文本输入框（支持 Shadow DOM），并在接收到侧边栏的“应用”消息时，将指定的提示词文本精准插入光标处。
-3. **`src/background` (Service Worker)**：扩展的后台驻留脚本。负责监听快捷键 (`Alt+Q`) 触发、处理扩展图标的点击事件（打开侧边栏），并在扩展安装时执行初始化的通信中转。
-4. **`src/store` (状态管理与存储)**：
-   - `promptStore`: 基于 Zustand，管理所有提示词数据的增删改查。
-   - `settingsStore`: 管理快捷键、悬浮球、同步开关等偏好设置。
-   - `storage.ts`: 封装 `chrome.storage.local` 和 `chrome.storage.sync`，实现本地存储与跨设备云端同步的无缝切换。
-5. **`src/options` (设置面板)**：提供用户界面的配置中心，支持数据导出备份（JSON格式）、重载内置 `prompt.md` 提示词库等高阶功能。
+## 安全说明
 
----
+- 仓库不应包含数据库密码、JWT 密钥、GitHub Token 或管理员密码
+- 生产环境必须使用高强度随机 `JWT_SECRET_KEY`
+- 如果敏感凭据曾经出现在历史文件或终端中，应立即轮换
 
-## 🔧 常见问题排查方案
+## License
 
-| 问题现象                                    | 可能原因                             | 解决排查方案                                                                                                                          |
-| ------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| **点击“应用”没有填入网页**          | 1. 网页未刷新 `<br>`2. 焦点未锁定  | 安装或更新插件后，请**必须刷新目标网页** (`F5`)，并用鼠标主动点击一下网页内的输入框（直到右下角出现悬浮球），再点击“应用”。 |
-| **导出的 JSON 文件 `prompts` 为空** | 旧版状态同步延迟 bug                 | 请确保插件版本升级到 `v0.1.7` 或以上，新版本已强制要求导出前初始化数据缓存。                                                        |
-| **快捷键冲突无法唤出**                | 浏览器或其他应用占用了 `Alt+Q`     | 进入插件设置页，在“快捷键”区域点击录制，更换一个不冲突的组合键（如 `Alt+P`）。                                                    |
-| **开启同步后数据未更新**              | 浏览器未登录 Google 账号，或容量超限 | 确保 Chrome 已登录账号并开启系统级同步。Chrome Sync 单条数据容量限制为 8KB，总量 100KB，建议定期清理废弃提示词。                      |
-| **页面右下角悬浮球遮挡内容**          | 悬浮球逻辑生效于全局                 | 如果觉得打扰，可以在设置页面关闭“启用悬浮球”选项，或者将该网页加入黑名单。                                                          |
-
----
+本项目当前未声明开源许可证。未经许可，请勿用于再分发或商业用途。

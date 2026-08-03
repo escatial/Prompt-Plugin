@@ -120,7 +120,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   // 健康检查
   if (message?.type === 'PING') {
-    sendResponse({ success: true, message: 'pong', version: '0.1.9' });
+    sendResponse({ success: true, message: 'pong', version: '2.0.0' });
     return true;
   }
 });

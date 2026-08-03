@@ -1,6 +1,9 @@
 import { create } from 'zustand';
 import { apiClient, isApiConfigured } from '../lib/api';
 import type { AppUser, AuthStore } from './types';
+import { usePromptStore } from './promptStore';
+import { useSettingsStore } from './settingsStore';
+import { ChromeStorage, DEFAULT_SETTINGS } from './storage';
 
 const localAdminUser: AppUser = {
     id: 'local-admin',
@@ -29,6 +32,7 @@ export const useAuthStore = create<AuthStore>((set) => ({
         try {
             await apiClient.bootstrapAdmin(account, password, name);
             const user = await apiClient.me();
+            await ChromeStorage.activateUser(user.id);
             set({
                 user,
                 isAuthenticated: true,
@@ -55,6 +59,7 @@ export const useAuthStore = create<AuthStore>((set) => ({
         try {
             await apiClient.login(account, password);
             const user = await apiClient.me();
+            await ChromeStorage.activateUser(user.id);
             set({
                 user,
                 isAuthenticated: true,
@@ -98,6 +103,8 @@ export const useAuthStore = create<AuthStore>((set) => ({
         set({ isLoading: true, error: null });
         try {
             await apiClient.logout();
+            usePromptStore.getState().replacePrompts([]);
+            useSettingsStore.setState({ settings: DEFAULT_SETTINGS, isLoading: false });
             set({
                 user: null,
                 isAuthenticated: false,
@@ -158,6 +165,7 @@ export const useAuthStore = create<AuthStore>((set) => ({
             }
 
             const user = await apiClient.me();
+            await ChromeStorage.activateUser(user.id);
             set({
                 user,
                 isAuthenticated: true,

@@ -126,6 +126,11 @@ export const usePromptStore = create<PromptStore>((set, get) => {
             ChromeStorage.savePrompts(prompts);
         },
 
+        replacePrompts: (prompts) => {
+            searchIndex = buildSearchIndex(prompts);
+            set({ prompts });
+        },
+
         addPrompt: (promptData) => {
             const newPrompt: Prompt = {
                 ...promptData,

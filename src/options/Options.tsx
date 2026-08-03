@@ -4,12 +4,12 @@ import { useAuthStore } from '../store/authStore';
 import { useAdminStore } from '../store/adminStore';
 import { AdminPanel } from '../components/AdminPanel';
 import { LoginForm } from '../components/LoginForm';
-import { HotkeyConfig, ExportData } from '../store';
+import { HotkeyConfig } from '../store';
 import { ChromeStorage } from '../store/storage';
-import { parseImport, ImportFormat } from '../lib/importers';
+import { parseImport } from '../lib/importers';
 
 function Options() {
-  const { settings, updateSettings, resetSettings, addToBlacklist, removeFromBlacklist, initialize: initSettings } = useSettingsStore();
+  const { settings, updateSettings, addToBlacklist, removeFromBlacklist, initialize: initSettings } = useSettingsStore();
   const { prompts, initialize: initPrompts } = usePromptStore();
   const { isAuthenticated, isAdmin, refreshUser } = useAuthStore();
   const { fetchUsers, fetchRequests } = useAdminStore();
@@ -86,18 +86,25 @@ function Options() {
   };
 
   const handleExport = () => {
-    const exportData: ExportData = {
-      version: '1.0.0',
-      exportDate: new Date().toISOString(),
-      prompts,
-      settings,
-    };
-    
-    const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+    const categories = new Map<string, typeof prompts>();
+    for (const prompt of prompts) {
+      const items = categories.get(prompt.category) || [];
+      items.push(prompt);
+      categories.set(prompt.category, items);
+    }
+    const markdown = Array.from(categories.entries())
+      .flatMap(([category, items]) => [
+        `# ${category}`,
+        '',
+        ...items.flatMap((prompt) => [`## ${prompt.title}`, '', prompt.content, '']),
+      ])
+      .join('\n')
+      .trimEnd();
+    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `prompt-sidebar-${new Date().toISOString().split('T')[0]}.json`;
+    a.download = `prompt-sidebar-${new Date().toISOString().split('T')[0]}.md`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -130,20 +137,8 @@ function Options() {
       }
       usePromptStore.getState().setPrompts(merged);
 
-      // JSON 格式（自带 settings）才更新设置
-      if (result.format === 'json' && result.settings) {
-        updateSettings(result.settings as any);
-      }
-
-      const formatLabel: Record<ImportFormat, string> = {
-        json: 'JSON',
-        markdown: 'Markdown',
-        csv: 'CSV',
-        word: 'Word',
-        unknown: '未知',
-      };
       const warnings = result.warnings.length > 0 ? `（${result.warnings.join('；')}）` : '';
-      setSuccessMessage(`从 ${formatLabel[result.format]} 文件导入 ${added} 条新提示词${warnings}`);
+      setSuccessMessage(`从 Markdown 文件导入 ${added} 条新提示词${warnings}`);
       setTimeout(() => setSuccessMessage(null), 5000);
     } catch (error) {
       setImportError(error instanceof Error ? error.message : '导入失败');
@@ -225,18 +220,6 @@ function Options() {
                     </label>
                   </div>
 
-                  <div className="flex items-center">
-                    <input
-                      type="checkbox"
-                      id="enableSync"
-                      checked={settings.enableSync}
-                      onChange={(e) => updateSettings({ enableSync: e.target.checked })}
-                      className="mr-2"
-                    />
-                    <label htmlFor="enableSync" className="text-sm text-gray-700 dark:text-gray-300">
-                      启用跨设备同步 (使用 Chrome 账号同步数据)
-                    </label>
-                  </div>
                 </div>
               </div>
 
@@ -338,13 +321,13 @@ function Options() {
                     <button
                       onClick={handleExport}
                       className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600">
-                      导出数据
+                      导出 Markdown
                     </button>
                     <label className="px-4 py-2 bg-green-500 text-white rounded cursor-pointer hover:bg-green-600">
-                      导入数据
+                      导入 Markdown
                       <input
                         type="file"
-                        accept=".json,.md,.markdown,.csv,.docx"
+                        accept=".md,.markdown,text/markdown"
                         onChange={handleImport}
                         className="hidden"
                       />
@@ -369,25 +352,6 @@ function Options() {
                       }}
                       className="px-4 py-2 bg-indigo-500 text-white rounded hover:bg-indigo-600">
                       立即同步到服务器
-                    </button>
-                  </div>
-                  <div className="pt-4 border-t border-gray-200 dark:border-gray-700 space-y-4">
-                    <button
-                      onClick={async () => {
-                        if (confirm('确认要重载内置提示词吗？这将会清空您当前所有的提示词数据并重新加载默认文件！')) {
-                          await ChromeStorage.clear();
-                          await usePromptStore.getState().initialize(true);
-                          setSuccessMessage('提示词已重新加载');
-                          setTimeout(() => setSuccessMessage(null), 3000);
-                        }
-                      }}
-                      className="px-4 py-2 bg-orange-500 text-white rounded hover:bg-orange-600 mr-3">
-                      重载内置提示词 (清空并重新导入)
-                    </button>
-                    <button
-                      onClick={resetSettings}
-                      className="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600">
-                      重置所有设置
                     </button>
                   </div>
                 </div>

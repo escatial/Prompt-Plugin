@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -66,7 +67,11 @@ def ensure_user_settings(db: Session, user_id: str) -> UserSetting:
 
 
 def serialize_settings(user_settings: UserSetting) -> SettingsSchema:
-    blacklist = json.loads(user_settings.blacklist or "[]")
+    try:
+        blacklist_data = json.loads(user_settings.blacklist or "[]")
+    except (json.JSONDecodeError, TypeError):
+        blacklist_data = []
+    blacklist = [item for item in blacklist_data if isinstance(item, str)] if isinstance(blacklist_data, list) else []
     return SettingsSchema(
         theme=user_settings.theme,
         sidebarBehavior=user_settings.sidebar_behavior,
@@ -107,10 +112,15 @@ def bootstrap_admin(payload: RegisterPayload, db: Session = Depends(get_database
 
     existing = db.scalar(select(User).where(User.email == payload.email))
     if existing:
+        # 关键修复：不应该强制把现有用户改成 admin。
+        # 如果同名 email 的用户存在但不是 admin，让他重新走申请流程。
+        if existing.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="该邮箱已注册但不是管理员，请联系管理员重置",
+            )
         existing.name = payload.name
         existing.password_hash = hash_password(payload.password)
-        existing.role = "admin"
-        existing.status = "active"
         existing.updated_at = datetime.now(timezone.utc)
         db.commit()
         ensure_user_settings(db, existing.id)
@@ -125,7 +135,14 @@ def bootstrap_admin(payload: RegisterPayload, db: Session = Depends(get_database
         approved_at=datetime.now(timezone.utc),
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="邮箱已存在",
+        )
     db.refresh(user)
     ensure_user_settings(db, user.id)
     return TokenResponse(access_token=create_access_token(user.id, user.role))
@@ -332,8 +349,12 @@ def sync_prompts(
     now = datetime.now(timezone.utc)
     next_prompts: list[Prompt] = []
     for item in payload.prompts:
+        # 关键修复：当 item.id 是空字符串时，"" or None 会返回 None，
+        # 然后 SQLAlchemy 用 generate_id() 生成新 UUID，这会导致主键冲突。
+        # 改为：显式判断空字符串，让 SQLAlchemy 用默认 UUID。
+        item_id = item.id if item.id and item.id.strip() else None
         prompt = Prompt(
-            id=item.id or None,
+            id=item_id,
             user_id=current_user.id,
             title=item.title,
             content=item.content,
@@ -346,7 +367,14 @@ def sync_prompts(
         db.add(prompt)
         next_prompts.append(prompt)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="同步冲突，请重试",
+        )
     for prompt in next_prompts:
         db.refresh(prompt)
     return [serialize_prompt(prompt) for prompt in next_prompts]
