@@ -37,5 +37,8 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      # prompt.md（内置初始提示词库）属私有数据不入库；CI 构建用占位文件
+      - name: Ensure seed prompt.md exists
+        run: test -f prompt.md || echo "# Prompt Sidebar" > prompt.md
       - name: Type check and build
         run: npm run build

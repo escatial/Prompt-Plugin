@@ -18,6 +18,10 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      # 注意：CI 构建的发布包内 seed prompt.md 为占位内容（私有提示词库不入库）；
+      # 如需携带个人初始库，请在本机构建发布
+      - name: Ensure seed prompt.md exists
+        run: test -f prompt.md || echo "# Prompt Sidebar" > prompt.md
       - name: Build and package extension
         run: npm run package
       - name: Create GitHub Release with zip
