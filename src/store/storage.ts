@@ -1,18 +1,17 @@
-import { Prompt, Settings, HotkeyConfig } from './types';
+import { Prompt, Settings, HotkeyConfig, Tombstone } from './types';
 import { apiClient, isApiConfigured } from '../lib/api';
 
 const STORAGE_KEY = 'prompt-sidebar-prompts';
 const INITIALIZED_KEY = 'prompt-sidebar-initialized';
 const SETTINGS_KEY = 'prompt-sidebar-settings';
-const SYNC_META_KEY = 'prompt-sidebar-sync-meta';
 const ACTIVE_USER_KEY = 'prompt-sidebar-active-user';
 const PROMPTS_DIRTY_KEY = 'prompt-sidebar-prompts-dirty';
 const SETTINGS_DIRTY_KEY = 'prompt-sidebar-settings-dirty';
+const TOMBSTONES_KEY = 'prompt-sidebar-tombstones';
+const LAST_SYNC_KEY = 'prompt-sidebar-last-sync';
 
-// 同步配额限制：单条 8KB，总量 100KB，最多 512 条
-const SYNC_MAX_ITEM_SIZE = 6 * 1024; // 留 2KB 余量
-const SYNC_MAX_TOTAL_SIZE = 90 * 1024; // 留 10KB 余量
-const SYNC_MAX_ITEMS = 480; // 留 32 条余量
+// 墓碑保留期：与服务端回收站清理周期一致，超期后即使继续上报服务端也已物理清理
+const TOMBSTONE_RETENTION_DAYS = 90;
 
 export const DEFAULT_HOTKEY: HotkeyConfig = {
     key: 'P',
@@ -35,22 +34,14 @@ export interface SyncResult {
     success: boolean;
     totalItems: number;
     totalSize: number;
-    skippedItems: string[]; // 因超限被跳过的提示词 ID
+    skippedItems: string[]; // 因超限被跳过的提示词 ID（v2.1 分片同步遗留字段，现恒为空）
     error?: string;
 }
 
-const isQuotaExceededError = (error: unknown): boolean => {
-    const message = error instanceof Error ? error.message : String(error);
-    return message.includes('QuotaBytesPerItem quota exceeded') ||
-        message.includes('MAX_ITEMS') ||
-        message.includes('QUOTA_BYTES') ||
-        message.includes('MAX_WRITE_OPERATIONS');
-};
-
 // ---- 多端合并工具 ----------------------------------------------------------
-// 同步是整库替换（后端删全建全），本地"未推送修改"如果直接整库推上去，
-// 会把服务器上其他设备的新改动冲掉（2026-11-11 事故）。
-// dirty 时必须先拉远端、按 id+updatedAt 合并，再推合并结果。
+// 同步协议：服务端按 id+updatedAt 逐条合并；删除靠显式墓碑列表传播。
+// 任何"整库盲推"都会复现 2026-11-11 事故，改动这里前先想清楚三个方向：
+// 新增/编辑（updatedAt 新者赢）、删除（墓碑 vs 编辑，时间新者赢）、收敛（采纳服务端合并结果）。
 
 const tsOf = (prompt: Prompt): number => {
     // 旧版本/导入的数据可能缺时间戳：视为最老（0），冲突时让位
@@ -58,10 +49,41 @@ const tsOf = (prompt: Prompt): number => {
     return Number.isNaN(t) ? 0 : t;
 };
 
-export const mergePrompts = (local: Prompt[], remote: Prompt[]): Prompt[] => {
+const tsOfValue = (value: string | undefined | null): number => {
+    const t = Date.parse(value || '');
+    return Number.isNaN(t) ? NaN : t;
+};
+
+/**
+ * 合并本地与远端提示词库。
+ * @param serverTombstones 服务端回收站推导出的墓碑（id → 删除时刻）：
+ *   本地行比删除时刻旧 → 已被别端删除，丢弃；比删除时刻新 → 本地未推送的编辑，保留（推送时复活）
+ * @param localTombstones 本端删除记录：删除时刻不早于远端行 → 该行保持删除
+ */
+export const mergePrompts = (
+    local: Prompt[],
+    remote: Prompt[],
+    serverTombstones: Map<string, string> = new Map(),
+    localTombstones: Tombstone[] = [],
+): Prompt[] => {
+    const localTombById = new Map(localTombstones.map((tombstone) => [tombstone.id, tombstone.deletedAt]));
     const byId = new Map<string, Prompt>();
     for (const prompt of remote) byId.set(prompt.id, prompt);
     for (const prompt of local) {
+        const localTombTs = tsOfValue(localTombById.get(prompt.id));
+        if (!Number.isNaN(localTombTs)) {
+            // 本端删过：远端行若更新（别端在删除后又编辑）则采用远端版本，否则维持删除
+            const remotePrompt = byId.get(prompt.id);
+            if (remotePrompt && tsOf(remotePrompt) > localTombTs) {
+                continue; // 保留远端行（已在 byId 中），本端墓碑将随推送被服务端判旧作废
+            }
+            byId.delete(prompt.id);
+            continue;
+        }
+        const serverTombTs = tsOfValue(serverTombstones.get(prompt.id));
+        if (!Number.isNaN(serverTombTs) && tsOf(prompt) <= serverTombTs) {
+            continue; // 别端已删除且本行没有更新的修改
+        }
         const remotePrompt = byId.get(prompt.id);
         // 同 id 取 updatedAt 新者；时间相同取远端（向服务器收敛）
         if (!remotePrompt || tsOf(prompt) > tsOf(remotePrompt)) {
@@ -104,15 +126,38 @@ const canonicalValue = (value: unknown): unknown => {
 const canonicalJson = (value: unknown): string => JSON.stringify(canonicalValue(value));
 
 export class ChromeStorage {
-    private static _promptSaveChain: Promise<void> = Promise.resolve();
+    private static _promptSaveChain: Promise<Prompt[]> = Promise.resolve([]);
     private static _settingsSaveChain: Promise<void> = Promise.resolve();
 
-    private static queuePromptSync(prompts: Prompt[]): Promise<void> {
+    /**
+     * 推送本地库到服务端并采纳合并结果。
+     * 串行化：并发保存必须按调用顺序推送，否则旧快照可能后到覆盖新数据。
+     */
+    private static queuePromptSync(prompts: Prompt[]): Promise<Prompt[]> {
         const snapshot = structuredClone(prompts);
         const operation = ChromeStorage._promptSaveChain.then(async () => {
-            await apiClient.syncPrompts(snapshot);
+            const tombstones = await ChromeStorage.getTombstones();
+            const merged = await apiClient.syncPrompts(snapshot, tombstones);
+
+            // 采纳服务端合并结果（P1-6）：仅在推送期间用户没有再编辑时写回，
+            // 否则保留 dirty，下次同步继续合并
+            const stored = await chrome.storage.local.get(STORAGE_KEY);
+            const storedPrompts = stored[STORAGE_KEY];
+            if (Array.isArray(storedPrompts) && canonicalPrompts(storedPrompts) === canonicalPrompts(snapshot)) {
+                await ChromeStorage._setLocalPrompts(merged);
+                await ChromeStorage.markPromptsClean(merged);
+            } else {
+                await ChromeStorage.markPromptsClean(snapshot);
+            }
+
+            // 编辑赢过删除的墓碑就地作废：服务端把该行保留为活行了
+            const liveIds = new Set(merged.map((prompt) => prompt.id));
+            await ChromeStorage.pruneTombstones(liveIds);
+            await chrome.storage.local.set({ [LAST_SYNC_KEY]: new Date().toISOString() });
+            return merged;
         });
-        ChromeStorage._promptSaveChain = operation.catch(() => undefined);
+        // 失败不阻塞后续保存：链条继续，下一次推送会带着最新数据重试
+        ChromeStorage._promptSaveChain = operation.catch(() => [] as Prompt[]);
         return operation;
     }
 
@@ -125,6 +170,50 @@ export class ChromeStorage {
         return operation;
     }
 
+    // ---- 墓碑 ---------------------------------------------------------------
+
+    static async getTombstones(): Promise<Tombstone[]> {
+        try {
+            const result = await chrome.storage.local.get(TOMBSTONES_KEY);
+            const list = result[TOMBSTONES_KEY];
+            if (!Array.isArray(list)) return [];
+            const cutoff = Date.now() - TOMBSTONE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+            // 顺带清理超期墓碑（服务端回收站同周期清理，再上报也无意义）
+            const kept = (list as Tombstone[]).filter((tombstone) => {
+                const ts = tsOfValue(tombstone.deletedAt);
+                return Number.isNaN(ts) || ts >= cutoff;
+            });
+            if (kept.length !== list.length) {
+                await chrome.storage.local.set({ [TOMBSTONES_KEY]: kept });
+            }
+            return kept;
+        } catch {
+            return [];
+        }
+    }
+
+    /** 记录一次本端删除。必须在下一次 savePrompts（推送）之前完成。 */
+    static async recordTombstone(id: string): Promise<void> {
+        if (!id) return;
+        const tombstones = await ChromeStorage.getTombstones();
+        const existing = tombstones.find((tombstone) => tombstone.id === id);
+        if (existing) {
+            existing.deletedAt = new Date().toISOString();
+        } else {
+            tombstones.push({ id, deletedAt: new Date().toISOString() });
+        }
+        await chrome.storage.local.set({ [TOMBSTONES_KEY]: tombstones });
+    }
+
+    /** 移除指定 id 的墓碑（服务端已把它们判为存活/物理清理时）。 */
+    private static async pruneTombstones(aliveIds: Set<string>): Promise<void> {
+        const tombstones = await ChromeStorage.getTombstones();
+        const kept = tombstones.filter((tombstone) => !aliveIds.has(tombstone.id));
+        if (kept.length !== tombstones.length) {
+            await chrome.storage.local.set({ [TOMBSTONES_KEY]: kept });
+        }
+    }
+
     static async activateUser(userId: string): Promise<void> {
         const result = await chrome.storage.local.get(ACTIVE_USER_KEY);
         const activeUserId = result[ACTIVE_USER_KEY];
@@ -135,59 +224,48 @@ export class ChromeStorage {
                 SETTINGS_KEY,
                 PROMPTS_DIRTY_KEY,
                 SETTINGS_DIRTY_KEY,
+                TOMBSTONES_KEY,
+                LAST_SYNC_KEY,
             ]);
         }
         await chrome.storage.local.set({ [ACTIVE_USER_KEY]: userId });
     }
 
     /**
-     * 获取提示词数据
-     * 读取策略：
-     * 1. 优先从本地读取（最完整的数据）
-     * 2. 如果本地为空但 sync 有数据，从 sync 拉取
+     * 获取提示词数据。
+     * 已登录：远端存活库为准；本地有未推送修改（dirty）时先与远端+双方墓碑合并再推送。
+     * 未登录/后端不可用：仅本地兜底（v2.2 起不再使用 chrome.storage.sync 分片）。
      */
     static async getPrompts(): Promise<Prompt[]> {
         try {
-            // 先读本地（无论登录与否都要读，作为兜底）
-            const localResult = await chrome.storage.local.get([STORAGE_KEY, INITIALIZED_KEY, PROMPTS_DIRTY_KEY]);
+            const localResult = await chrome.storage.local.get([STORAGE_KEY, PROMPTS_DIRTY_KEY]);
             const localData = Array.isArray(localResult[STORAGE_KEY]) ? localResult[STORAGE_KEY] : [];
 
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
-                    if (localResult[PROMPTS_DIRTY_KEY] === true) {
-                        // 本地有未同步的修改：绝不直接整库推送——
-                        // 那会把服务器上其他设备已同步的新改动整库冲掉。
-                        // 先拉远端，按 id+updatedAt 合并两边的修改，再推合并结果。
-                        const remotePrompts = await apiClient.listPrompts();
-                        const merged = mergePrompts(localData, remotePrompts);
-                        await ChromeStorage._setLocalPrompts(merged);
-                        await ChromeStorage.queuePromptSync(merged);
-                        await ChromeStorage.markPromptsClean(merged);
-                        return merged;
-                    }
                     const remotePrompts = await apiClient.listPrompts();
 
-                    // 非 dirty（本地无未同步修改）：远端整库覆盖本地，删除也能正常传播。
-                    // 并发窗口（本地刚编辑、savePrompts 的推送还在 in-flight）由
-                    // savePrompts 侧的 dirty 标记保护，不会走到这里丢数据。
+                    if (localResult[PROMPTS_DIRTY_KEY] === true) {
+                        // 本地有未同步的修改：绝不直接整库推送。
+                        // 拉远端 + 服务端墓碑，按 id+updatedAt（含删除仲裁）合并后再推。
+                        const trashEntries = await apiClient.listTrash(500).catch(() => []);
+                        const serverTombstones = new Map(
+                            trashEntries.map((entry) => [entry.promptId, entry.deletedAt]),
+                        );
+                        const localTombstones = await ChromeStorage.getTombstones();
+                        const merged = mergePrompts(localData, remotePrompts, serverTombstones, localTombstones);
+                        await ChromeStorage._setLocalPrompts(merged);
+                        // 推送成功后以服务端合并结果为准（即使为空：全部被删也是合法状态）
+                        return await ChromeStorage.queuePromptSync(merged);
+                    }
+
+                    // 非 dirty：远端存活库整体覆盖本地（墓碑协议下缺席即已被删除，可放心收敛）
                     await ChromeStorage._setLocalPrompts(remotePrompts);
+                    await chrome.storage.local.set({ [LAST_SYNC_KEY]: new Date().toISOString() });
                     return remotePrompts;
                 } catch {
                     // 后端不可用时回退本地缓存（dirty 标记保留，恢复连接后走合并）
                 }
-            }
-
-            // 未登录或后端不可用，优先返回本地
-            if (localData.length > 0) {
-                return localData;
-            }
-
-            // 本地为空，尝试从 sync 区域拉取
-            const syncPrompts = await this.getPromptsFromSync();
-            if (syncPrompts.length > 0) {
-                // 同步到本地（避免下次再走 sync 拉取）
-                await chrome.storage.local.set({ [STORAGE_KEY]: syncPrompts });
-                return syncPrompts;
             }
 
             return localData;
@@ -198,52 +276,7 @@ export class ChromeStorage {
     }
 
     /**
-     * 从 sync 区域分片读取数据
-     */
-    private static async getPromptsFromSync(): Promise<Prompt[]> {
-        try {
-            // 读取分片元数据
-            const metaResult = await chrome.storage.sync.get(SYNC_META_KEY);
-            const meta = metaResult[SYNC_META_KEY] as { totalShards: number; updatedAt: string } | undefined;
-
-            if (!meta || meta.totalShards === 0) {
-                // 兼容老版本：尝试读取单条数据
-                const directResult = await chrome.storage.sync.get(STORAGE_KEY);
-                const direct = directResult[STORAGE_KEY];
-                if (Array.isArray(direct)) {
-                    return direct;
-                }
-                return [];
-            }
-
-            // 读取所有分片
-            const shardKeys: string[] = [];
-            for (let i = 0; i < meta.totalShards; i++) {
-                shardKeys.push(`${STORAGE_KEY}_shard_${i}`);
-            }
-
-            const shardResult = await chrome.storage.sync.get(shardKeys);
-            const prompts: Prompt[] = [];
-
-            for (let i = 0; i < meta.totalShards; i++) {
-                const shardData = shardResult[`${STORAGE_KEY}_shard_${i}`];
-                if (Array.isArray(shardData)) {
-                    prompts.push(...shardData);
-                }
-            }
-
-            return prompts;
-        } catch (error) {
-            console.error('[Storage] getPromptsFromSync error:', error);
-            return [];
-        }
-    }
-
-    /**
-     * 保存提示词数据
-     * 写入策略：
-     * 1. 本地存储保存完整数据
-     * 2. 同步存储自动分片，并跳过超限项目
+     * 保存提示词数据：本地落盘（标记 dirty）→ 已登录则推送并采纳合并结果。
      */
     static async savePrompts(prompts: Prompt[]): Promise<SyncResult> {
         const result: SyncResult = {
@@ -254,21 +287,15 @@ export class ChromeStorage {
         };
 
         try {
-            // 1. 本地保存（无限制），使用抑制 onChanged 的写入，
-            //    避免后续 setPrompts 回调再次写入导致用户修改被覆盖
+            // 本地保存（无限制），使用抑制 onChanged 的写入，
+            // 避免后续 setPrompts 回调再次写入导致用户修改被覆盖
             await ChromeStorage._setLocalPrompts(prompts, true);
 
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
-                    // 关键修复：不要用 remotePrompts 再次覆盖本地。
-                    // 原因：
-                    // 1. 同步是"全删全建"，remotePrompts 与刚发出的 prompts 内容一致
-                    // 2. 再次 set 会触发 chrome.storage.onChanged，触发 setPrompts 的回调，
-                    //    而 setPrompts 内部又调 savePrompts，进入死循环
-                    // 3. 如果 syncPrompts 期间有并发，remotePrompts 可能比本地旧
-                    await ChromeStorage.queuePromptSync(prompts);
-                    await ChromeStorage.markPromptsClean(prompts);
-                    result.totalSize = JSON.stringify(prompts).length;
+                    const serverMerged = await ChromeStorage.queuePromptSync(prompts);
+                    result.totalItems = serverMerged.length;
+                    result.totalSize = JSON.stringify(serverMerged).length;
                     return result;
                 } catch (error) {
                     result.success = false;
@@ -277,166 +304,13 @@ export class ChromeStorage {
                 }
             }
 
-            const settings = await this.getSettings();
-            if (!settings.enableSync) {
-                return result;
-            }
-
-            // 2. 同步保存（分片 + 跳过超限项）
-            const syncResult = await this.savePromptsToSync(prompts);
-            result.success = syncResult.success;
-            result.totalSize = syncResult.totalSize;
-            result.skippedItems = syncResult.skippedItems;
-            result.error = syncResult.error;
-
-            if (!syncResult.success) {
-                await this.disableSyncFallback(syncResult.error);
-            }
-
+            // 未配置后端：仅本地保存（跨设备同步依赖登录后端）
+            result.totalSize = JSON.stringify(prompts).length;
             return result;
         } catch (error) {
             result.success = false;
             result.error = error instanceof Error ? error.message : 'Unknown error';
             return result;
-        }
-    }
-
-    /**
-     * 分片保存到 sync 区域
-     */
-    private static async savePromptsToSync(prompts: Prompt[]): Promise<SyncResult> {
-        const result: SyncResult = {
-            success: true,
-            totalItems: prompts.length,
-            totalSize: 0,
-            skippedItems: [],
-        };
-
-        try {
-            const oldMeta = await chrome.storage.sync.get(SYNC_META_KEY);
-            const oldMetaData = oldMeta[SYNC_META_KEY] as { totalShards: number } | undefined;
-
-            // 分片策略：按大小分片（每片不超过 6KB）
-            const shards: Prompt[][] = [[]];
-            let currentShardSize = 0;
-            const SHARD_OVERHEAD = 200; // JSON 包装 + key 开销估算
-
-            for (const prompt of prompts) {
-                const promptSize = JSON.stringify(prompt).length + SHARD_OVERHEAD;
-
-                // 单条超限，跳过
-                if (promptSize > SYNC_MAX_ITEM_SIZE) {
-                    result.skippedItems.push(prompt.id);
-                    continue;
-                }
-
-                // 当前分片加上这条会超限，开启新分片
-                if (currentShardSize + promptSize > SYNC_MAX_ITEM_SIZE) {
-                    shards.push([]);
-                    currentShardSize = 0;
-                }
-
-                shards[shards.length - 1].push(prompt);
-                currentShardSize += promptSize;
-                result.totalSize += promptSize;
-            }
-
-            // 检查总大小和分片数
-            if (result.totalSize > SYNC_MAX_TOTAL_SIZE) {
-                result.success = false;
-                result.error = `同步数据总大小超限（${result.totalSize} > ${SYNC_MAX_TOTAL_SIZE}）`;
-                return result;
-            }
-
-            if (shards.length > SYNC_MAX_ITEMS) {
-                result.success = false;
-                result.error = `同步分片数超限（${shards.length} > ${SYNC_MAX_ITEMS}）`;
-                return result;
-            }
-
-            // 写入所有分片
-            const shardData: Record<string, Prompt[]> = {};
-            shards.forEach((shard, index) => {
-                shardData[`${STORAGE_KEY}_shard_${index}`] = shard;
-            });
-
-            // 分批写入（每批最多 20 个分片）
-            const BATCH_SIZE = 20;
-            for (let i = 0; i < shards.length; i += BATCH_SIZE) {
-                const batch: Record<string, Prompt[]> = {};
-                const end = Math.min(i + BATCH_SIZE, shards.length);
-                for (let j = i; j < end; j++) {
-                    batch[`${STORAGE_KEY}_shard_${j}`] = shards[j];
-                }
-                await chrome.storage.sync.set(batch);
-            }
-
-            // 写入元数据
-            await chrome.storage.sync.set({
-                [SYNC_META_KEY]: {
-                    totalShards: shards.length,
-                    updatedAt: new Date().toISOString(),
-                },
-            });
-
-            if (oldMetaData && oldMetaData.totalShards > shards.length) {
-                const oldKeys: string[] = [];
-                for (let i = shards.length; i < oldMetaData.totalShards; i++) {
-                    oldKeys.push(`${STORAGE_KEY}_shard_${i}`);
-                }
-                await chrome.storage.sync.remove(oldKeys);
-            }
-            await chrome.storage.sync.remove([STORAGE_KEY]);
-
-            // 同步初始化标记
-            await chrome.storage.sync.set({ [INITIALIZED_KEY]: true });
-
-            return result;
-        } catch (error) {
-            result.success = false;
-            result.error = error instanceof Error ? error.message : 'Sync save failed';
-            if (!isQuotaExceededError(error)) {
-                console.warn('[Storage] savePromptsToSync unexpected error:', error);
-            }
-            return result;
-        }
-    }
-
-    private static async disableSyncFallback(reason?: string): Promise<void> {
-        try {
-            const settings = await this.getSettings();
-            if (!settings.enableSync) {
-                return;
-            }
-
-            const nextSettings = { ...settings, enableSync: false };
-            await chrome.storage.local.set({ [SETTINGS_KEY]: nextSettings });
-
-            try {
-                const meta = await chrome.storage.sync.get(SYNC_META_KEY);
-                const metaData = meta[SYNC_META_KEY] as { totalShards: number } | undefined;
-                const keysToRemove = [STORAGE_KEY, SYNC_META_KEY, INITIALIZED_KEY];
-
-                if (metaData?.totalShards) {
-                    for (let i = 0; i < metaData.totalShards; i++) {
-                        keysToRemove.push(`${STORAGE_KEY}_shard_${i}`);
-                    }
-                }
-
-                await chrome.storage.sync.remove(keysToRemove);
-            } catch {
-                // 清理失败不影响本地降级
-            }
-
-            try {
-                await chrome.storage.sync.set({ [SETTINGS_KEY]: nextSettings });
-            } catch {
-                // sync 区域已超限时，保底只写本地即可
-            }
-
-            console.warn('[Storage] 已自动关闭跨设备同步，原因：', reason || 'sync 配额超限');
-        } catch (error) {
-            console.warn('[Storage] disableSyncFallback failed:', error);
         }
     }
 
@@ -470,7 +344,7 @@ export class ChromeStorage {
     }
 
     /**
-     * 获取设置 - 同时检查两个区域
+     * 获取设置 - 已登录以服务端为准，否则本地（旧版 sync 区域仅作只读兼容）
      */
     static async getSettings(): Promise<Settings> {
         try {
@@ -496,7 +370,7 @@ export class ChromeStorage {
                 chrome.storage.sync.get(SETTINGS_KEY),
             ]);
 
-            // 优先使用同步设置
+            // 兼容旧版本写入 sync 区域的设置
             const data = syncResult[SETTINGS_KEY] || localResult[SETTINGS_KEY];
             return data ? { ...DEFAULT_SETTINGS, ...data } : DEFAULT_SETTINGS;
         } catch {
@@ -522,9 +396,8 @@ export class ChromeStorage {
                 }
             }
 
-            await Promise.all([
-                chrome.storage.sync.set({ [SETTINGS_KEY]: settings }),
-            ]);
+            // 未配置后端：单键写入 sync 区域（设置对象很小，无需分片）
+            await chrome.storage.sync.set({ [SETTINGS_KEY]: settings }).catch(() => undefined);
         } catch {
             await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
         }
@@ -534,33 +407,24 @@ export class ChromeStorage {
      * 清空所有数据
      */
     static async clear(): Promise<void> {
-        // 清理所有分片
-        const meta = await chrome.storage.sync.get(SYNC_META_KEY);
-        const metaData = meta[SYNC_META_KEY] as { totalShards: number } | undefined;
-        if (metaData && metaData.totalShards > 0) {
-            const shardKeys: string[] = [];
-            for (let i = 0; i < metaData.totalShards; i++) {
-                shardKeys.push(`${STORAGE_KEY}_shard_${i}`);
-            }
-            await chrome.storage.sync.remove(shardKeys);
-        }
-
         await Promise.all([
             chrome.storage.local.remove([
                 STORAGE_KEY,
                 INITIALIZED_KEY,
                 SETTINGS_KEY,
-                SYNC_META_KEY,
                 ACTIVE_USER_KEY,
                 PROMPTS_DIRTY_KEY,
                 SETTINGS_DIRTY_KEY,
+                TOMBSTONES_KEY,
+                LAST_SYNC_KEY,
             ]),
-            chrome.storage.sync.remove([STORAGE_KEY, INITIALIZED_KEY, SETTINGS_KEY, SYNC_META_KEY]),
+            // 旧版本残留的 sync 区域数据一并清理
+            chrome.storage.sync.remove([STORAGE_KEY, INITIALIZED_KEY, SETTINGS_KEY]),
         ]);
     }
 
     /**
-     * 获取同步状态信息
+     * 获取同步状态信息（v2.2 起以后端登录态为口径，不再是 chrome.storage.sync 分片）
      */
     static async getSyncStatus(): Promise<{
         enabled: boolean;
@@ -569,18 +433,15 @@ export class ChromeStorage {
         lastSyncTime: string | null;
     }> {
         try {
-            const settings = await this.getSettings();
-            const meta = await chrome.storage.sync.get(SYNC_META_KEY);
-            const metaData = meta[SYNC_META_KEY] as { totalShards: number; updatedAt: string } | undefined;
-
-            // 计算已用空间
-            const usage = await chrome.storage.sync.getBytesInUse();
-
+            const loggedIn = isApiConfigured && Boolean(await apiClient.getToken());
+            const local = await chrome.storage.local.get([STORAGE_KEY, LAST_SYNC_KEY]);
+            const prompts = Array.isArray(local[STORAGE_KEY]) ? local[STORAGE_KEY] : [];
+            const lastSync = typeof local[LAST_SYNC_KEY] === 'string' ? local[LAST_SYNC_KEY] as string : null;
             return {
-                enabled: settings.enableSync,
-                itemCount: metaData?.totalShards || 0,
-                totalSize: usage,
-                lastSyncTime: metaData?.updatedAt || null,
+                enabled: loggedIn,
+                itemCount: prompts.length,
+                totalSize: JSON.stringify(prompts).length,
+                lastSyncTime: lastSync,
             };
         } catch {
             return { enabled: false, itemCount: 0, totalSize: 0, lastSyncTime: null };
@@ -588,28 +449,18 @@ export class ChromeStorage {
     }
 
     /**
-     * 监听存储变化 - 当其他设备同步数据过来时触发
+     * 监听本地存储变化 - 同一浏览器的其他上下文（options/浮球页）写入时刷新
      */
     static onChanged(callback: (changes: { prompts?: Prompt[] }, area: string) => void): () => void {
         const listener = async (changes: { [key: string]: chrome.storage.StorageChange }, areaName: string) => {
-            // 监听分片变化
-            const shardChanges: string[] = [];
-            for (const key of Object.keys(changes)) {
-                if (key.startsWith(`${STORAGE_KEY}_shard_`) || key === STORAGE_KEY) {
-                    shardChanges.push(key);
-                }
-            }
+            if (areaName !== 'local') return;
+            if (!(STORAGE_KEY in changes)) return;
 
-            if (areaName === 'sync' && !changes[SYNC_META_KEY]) return;
-            if (areaName === 'local' && shardChanges.length === 0) return;
-
-            // 关键修复：如果变化是在 sync 写入过程中产生的，则忽略回调，
-            // 避免我们自己写的本地存储变化触发 setPrompts，导致本地未保存的修改被覆盖。
-            if (areaName === 'local' && ChromeStorage._suppressLocalChange) {
+            // 我们自己写入本地时跳过回调，避免把同一份数据再次写入
+            if (ChromeStorage._suppressLocalChange) {
                 return;
             }
 
-            // 重新加载所有分片
             const newPrompts = await this.getPrompts();
             callback({ prompts: newPrompts }, areaName);
         };

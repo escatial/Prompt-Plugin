@@ -9,6 +9,27 @@ export interface Prompt {
     updatedAt: string;
 }
 
+/** 墓碑：本端删除过的提示词，同步时显式上报以向其他设备传播删除。 */
+export interface Tombstone {
+    id: string;
+    deletedAt: string;
+}
+
+/** 服务端回收站条目（GET /api/prompts/trash）。 */
+export interface TrashEntry {
+    id: number;
+    promptId: string;
+    title: string;
+    content: string;
+    category: string;
+    tags: string[];
+    isFavorite: boolean;
+    createdAt: string | null;
+    updatedAt: string | null;
+    deleteReason: string;
+    deletedAt: string;
+}
+
 export interface PromptStoreState {
     prompts: Prompt[];
     isLoading: boolean;
@@ -39,7 +60,7 @@ export interface PromptStoreActions {
     replacePrompts: (prompts: Prompt[]) => void;
     addPrompt: (prompt: Omit<Prompt, 'id' | 'createdAt' | 'updatedAt'>) => void;
     updatePrompt: (id: string, updates: Partial<Omit<Prompt, 'id' | 'createdAt'>>) => void;
-    deletePrompt: (id: string) => void;
+    deletePrompt: (id: string) => Promise<void>;
     toggleFavorite: (id: string) => void;
     setSelectedPromptId: (id: string | null) => void;
     setSearchQuery: (query: string) => void;

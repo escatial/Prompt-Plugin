@@ -5,7 +5,9 @@ import { useAdminStore } from '../store/adminStore';
 import { AdminPanel } from '../components/AdminPanel';
 import { LoginForm } from '../components/LoginForm';
 import { HotkeyConfig } from '../store';
+import { TrashEntry } from '../store/types';
 import { ChromeStorage } from '../store/storage';
+import { apiClient, isApiConfigured } from '../lib/api';
 import { parseImport } from '../lib/importers';
 
 function Options() {
@@ -19,6 +21,10 @@ function Options() {
   const [newBlacklistUrl, setNewBlacklistUrl] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [showTrash, setShowTrash] = useState(false);
+  const [trashEntries, setTrashEntries] = useState<TrashEntry[]>([]);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashBusy, setTrashBusy] = useState(false);
 
   useEffect(() => {
     initSettings();
@@ -144,6 +150,65 @@ function Options() {
       setImportError(error instanceof Error ? error.message : '导入失败');
     }
     e.target.value = '';
+  };
+
+  // ---- 回收站（P3-13）-------------------------------------------------------
+
+  const loadTrash = async () => {
+    if (!isApiConfigured) return;
+    setTrashLoading(true);
+    try {
+      setTrashEntries(await apiClient.listTrash(200));
+    } catch {
+      setImportError('回收站加载失败');
+    } finally {
+      setTrashLoading(false);
+    }
+  };
+
+  const refreshPromptsFromServer = async () => {
+    try {
+      const remote = await apiClient.listPrompts();
+      usePromptStore.getState().setPrompts(remote);
+    } catch {
+      // 忽略：下次打开侧边栏会重新拉取
+    }
+  };
+
+  const handleToggleTrash = () => {
+    const next = !showTrash;
+    setShowTrash(next);
+    if (next && trashEntries.length === 0) loadTrash();
+  };
+
+  const handleRestoreTrash = async (ids: number[]) => {
+    setTrashBusy(true);
+    try {
+      await apiClient.restoreTrash(ids);
+      await loadTrash();
+      await refreshPromptsFromServer();
+      setSuccessMessage(ids.length > 0 ? `已恢复 ${ids.length} 条提示词` : '已恢复全部回收站提示词');
+      setTimeout(() => setSuccessMessage(null), 3000);
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : '恢复失败');
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
+  const handleClearTrash = async () => {
+    if (!window.confirm('确定清空回收站？清空后这些提示词将无法再从插件内恢复。')) return;
+    setTrashBusy(true);
+    try {
+      await apiClient.clearTrash();
+      await loadTrash();
+      setSuccessMessage('回收站已清空');
+      setTimeout(() => setSuccessMessage(null), 3000);
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : '清空回收站失败');
+    } finally {
+      setTrashBusy(false);
+    }
   };
 
   // 如果未登录，显示登录页面
@@ -353,7 +418,66 @@ function Options() {
                       className="px-4 py-2 bg-indigo-500 text-white rounded hover:bg-indigo-600">
                       立即同步到服务器
                     </button>
+                    {isApiConfigured && (
+                      <button
+                        onClick={handleToggleTrash}
+                        className="px-4 py-2 bg-gray-500 text-white rounded hover:bg-gray-600">
+                        {showTrash ? '收起回收站' : '回收站'}
+                      </button>
+                    )}
                   </div>
+
+                  {showTrash && (
+                    <div className="border border-gray-200 dark:border-gray-700 rounded p-4">
+                      <div className="flex items-center justify-between mb-3">
+                        <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                          回收站（被同步或删除丢弃的提示词，保留 90 天）
+                        </h3>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={() => handleRestoreTrash([])}
+                            disabled={trashBusy || trashEntries.length === 0}
+                            className="px-3 py-1 text-xs bg-green-500 text-white rounded hover:bg-green-600 disabled:opacity-50">
+                            全部恢复
+                          </button>
+                          <button
+                            onClick={handleClearTrash}
+                            disabled={trashBusy || trashEntries.length === 0}
+                            className="px-3 py-1 text-xs bg-red-500 text-white rounded hover:bg-red-600 disabled:opacity-50">
+                            清空
+                          </button>
+                        </div>
+                      </div>
+                      {trashLoading ? (
+                        <p className="text-sm text-gray-500 dark:text-gray-400">加载中...</p>
+                      ) : trashEntries.length === 0 ? (
+                        <p className="text-sm text-gray-500 dark:text-gray-400">回收站是空的</p>
+                      ) : (
+                        <div className="space-y-2 max-h-72 overflow-y-auto">
+                          {trashEntries.map((entry) => (
+                            <div
+                              key={entry.id}
+                              className="flex items-center justify-between p-2 bg-gray-100 dark:bg-gray-700 rounded"
+                            >
+                              <div className="min-w-0 mr-3">
+                                <p className="text-sm text-gray-700 dark:text-gray-300 truncate">{entry.title}</p>
+                                <p className="text-xs text-gray-400">
+                                  删除于 {new Date(entry.deletedAt).toLocaleString()}
+                                  {entry.deleteReason === 'retention' ? '（保留期转存）' : ''}
+                                </p>
+                              </div>
+                              <button
+                                onClick={() => handleRestoreTrash([entry.id])}
+                                disabled={trashBusy}
+                                className="px-3 py-1 text-xs bg-blue-500 text-white rounded hover:bg-blue-600 disabled:opacity-50 whitespace-nowrap">
+                                恢复
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

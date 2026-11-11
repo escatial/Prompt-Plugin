@@ -57,6 +57,9 @@ class Prompt(Base):
     is_favorite: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+    # 墓碑（软删除）：同步协议用显式删除列表传播删除，非空表示已删除；
+    # 保留 90 天后由清理任务转入 prompt_trash 并物理删除
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
 
     user: Mapped[User] = relationship(back_populates="prompts")
 

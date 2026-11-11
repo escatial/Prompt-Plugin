@@ -5,6 +5,10 @@ import { parseMarkdownToPrompts } from './parseMarkdown';
 import mdContent from '../../prompt.md?raw';
 
 const generateId = (): string => {
+    // 优先用加密级 UUID，避免多端并发创建时 Date.now+Math.random 撞 id
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
     return Date.now().toString(36) + Math.random().toString(36).substr(2);
 };
 
@@ -160,13 +164,15 @@ export const usePromptStore = create<PromptStore>((set, get) => {
             saveToStorage(updatedPrompts);
         },
 
-        deletePrompt: (id) => {
+        deletePrompt: async (id) => {
             const filteredPrompts = get().prompts.filter(p => p.id !== id);
             const { selectedPromptId } = get();
             const newSelectedId = selectedPromptId === id ? null : selectedPromptId;
             set({ prompts: filteredPrompts, selectedPromptId: newSelectedId });
             searchIndex = buildSearchIndex(filteredPrompts);
-            saveToStorage(filteredPrompts);
+            // 先记墓碑再保存：删除必须先于下一次推送落盘，否则删除不会被传播
+            await ChromeStorage.recordTombstone(id);
+            await saveToStorage(filteredPrompts);
         },
 
         toggleFavorite: (id) => {

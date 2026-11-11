@@ -118,8 +118,18 @@ class PromptResponse(BaseModel):
     updatedAt: datetime
 
 
+class DeletedPromptPayload(BaseModel):
+    """墓碑：客户端在本端删除过的提示词，同步时显式上报以传播删除。"""
+
+    id: str = Field(min_length=1, max_length=64)
+    deletedAt: datetime | None = None
+
+
 class SyncPromptsPayload(BaseModel):
     prompts: list[PromptPayload]
+    # tombstone-aware 客户端总是携带该字段（可为空数组）；旧客户端不带（None），
+    # 服务端据此区分"缺席即删除"（旧协议）与"缺席仅代表未见过"（墓碑协议）
+    deleted: list[DeletedPromptPayload] | None = None
 
     @field_validator("prompts")
     @classmethod
@@ -128,6 +138,16 @@ class SyncPromptsPayload(BaseModel):
         if len(prompt_ids) != len(set(prompt_ids)):
             raise ValueError("同一次同步中不能包含重复的提示词 ID")
         return prompts
+
+    @field_validator("deleted")
+    @classmethod
+    def validate_unique_deleted_ids(cls, deleted: list[DeletedPromptPayload] | None) -> list[DeletedPromptPayload] | None:
+        if deleted is None:
+            return None
+        deleted_ids = [entry.id for entry in deleted]
+        if len(deleted_ids) != len(set(deleted_ids)):
+            raise ValueError("同一次同步中不能包含重复的删除 ID")
+        return deleted
 
 
 class TrashEntryResponse(BaseModel):

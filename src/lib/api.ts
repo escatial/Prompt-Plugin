@@ -1,4 +1,4 @@
-import type { AppUser, Prompt, Settings, UserRequest, UserRole, UserStatus } from '../store/types';
+import type { AppUser, Prompt, Settings, Tombstone, TrashEntry, UserRequest, UserRole, UserStatus } from '../store/types';
 
 const RAW_API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 // 去掉末尾斜杠，并去掉末尾的 "/api"，避免和 path 的 "/api/..." 拼起来变成 /api/api/...
@@ -166,7 +166,7 @@ export const apiClient = {
         return apiRequest<Prompt[]>('/api/prompts', {}, true);
     },
 
-    async syncPrompts(prompts: Prompt[]) {
+    async syncPrompts(prompts: Prompt[], deleted: Tombstone[] = []) {
         return apiRequest<Prompt[]>('/api/prompts/sync', {
             method: 'PUT',
             body: JSON.stringify({
@@ -180,7 +180,30 @@ export const apiClient = {
                     createdAt: prompt.createdAt,
                     updatedAt: prompt.updatedAt,
                 })),
+                // 始终携带（可为空数组）：服务端以"字段是否存在"区分
+                // 墓碑协议客户端与旧版客户端（缺席即删除）
+                deleted: deleted.map((tombstone) => ({
+                    id: tombstone.id,
+                    deletedAt: tombstone.deletedAt,
+                })),
             }),
+        }, true);
+    },
+
+    async listTrash(limit = 100, offset = 0) {
+        return apiRequest<TrashEntry[]>(`/api/prompts/trash?limit=${limit}&offset=${offset}`, {}, true);
+    },
+
+    async restoreTrash(ids: number[] = []) {
+        return apiRequest<Prompt[]>('/api/prompts/trash/restore', {
+            method: 'POST',
+            body: JSON.stringify({ ids }),
+        }, true);
+    },
+
+    async clearTrash() {
+        return apiRequest<{ message: string }>('/api/prompts/trash', {
+            method: 'DELETE',
         }, true);
     },
 
