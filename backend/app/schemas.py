@@ -130,6 +130,25 @@ class SyncPromptsPayload(BaseModel):
         return prompts
 
 
+class TrashEntryResponse(BaseModel):
+    id: int
+    promptId: str
+    title: str
+    content: str
+    category: str
+    tags: list[str]
+    isFavorite: bool
+    createdAt: datetime | None = None
+    updatedAt: datetime | None = None
+    deleteReason: str
+    deletedAt: datetime
+
+
+class RestoreTrashPayload(BaseModel):
+    # 回收站条目主键列表；为空表示全部恢复
+    ids: list[int] = Field(default_factory=list)
+
+
 class BootstrapResponse(BaseModel):
     user: UserBase
     settings: SettingsSchema

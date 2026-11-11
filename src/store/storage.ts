@@ -47,6 +47,62 @@ const isQuotaExceededError = (error: unknown): boolean => {
         message.includes('MAX_WRITE_OPERATIONS');
 };
 
+// ---- 多端合并工具 ----------------------------------------------------------
+// 同步是整库替换（后端删全建全），本地"未推送修改"如果直接整库推上去，
+// 会把服务器上其他设备的新改动冲掉（2026-11-11 事故）。
+// dirty 时必须先拉远端、按 id+updatedAt 合并，再推合并结果。
+
+const tsOf = (prompt: Prompt): number => {
+    // 旧版本/导入的数据可能缺时间戳：视为最老（0），冲突时让位
+    const t = Date.parse(prompt.updatedAt || prompt.createdAt || '');
+    return Number.isNaN(t) ? 0 : t;
+};
+
+export const mergePrompts = (local: Prompt[], remote: Prompt[]): Prompt[] => {
+    const byId = new Map<string, Prompt>();
+    for (const prompt of remote) byId.set(prompt.id, prompt);
+    for (const prompt of local) {
+        const remotePrompt = byId.get(prompt.id);
+        // 同 id 取 updatedAt 新者；时间相同取远端（向服务器收敛）
+        if (!remotePrompt || tsOf(prompt) > tsOf(remotePrompt)) {
+            byId.set(prompt.id, prompt);
+        }
+    }
+    return Array.from(byId.values());
+};
+
+// 键序无关的规范化序列化，用于 markPromptsClean 的相等判断——
+// 直接 JSON.stringify 会因对象键序不同而永远"不相等"
+const canonicalPrompt = (prompt: Prompt): string => {
+    const source = prompt as unknown as Record<string, unknown>;
+    const ordered: Record<string, unknown> = {};
+    for (const key of Object.keys(source).sort()) {
+        ordered[key] = key === 'tags' && Array.isArray(source[key])
+            ? [...(source[key] as unknown[])].sort()
+            : source[key];
+    }
+    return JSON.stringify(ordered);
+};
+
+const canonicalPrompts = (prompts: Prompt[]): string =>
+    prompts.map(canonicalPrompt).sort().join('|');
+
+// 递归按键序规范化的序列化，供设置对象的相等判断使用
+const canonicalValue = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonicalValue);
+    if (value && typeof value === 'object') {
+        const source = value as Record<string, unknown>;
+        const ordered: Record<string, unknown> = {};
+        for (const key of Object.keys(source).sort()) {
+            ordered[key] = canonicalValue(source[key]);
+        }
+        return ordered;
+    }
+    return value;
+};
+
+const canonicalJson = (value: unknown): string => JSON.stringify(canonicalValue(value));
+
 export class ChromeStorage {
     private static _promptSaveChain: Promise<void> = Promise.resolve();
     private static _settingsSaveChain: Promise<void> = Promise.resolve();
@@ -99,21 +155,25 @@ export class ChromeStorage {
             if (isApiConfigured && await apiClient.getToken()) {
                 try {
                     if (localResult[PROMPTS_DIRTY_KEY] === true) {
-                        await ChromeStorage.queuePromptSync(localData);
-                        await ChromeStorage.markPromptsClean(localData);
-                        return localData;
+                        // 本地有未同步的修改：绝不直接整库推送——
+                        // 那会把服务器上其他设备已同步的新改动整库冲掉。
+                        // 先拉远端，按 id+updatedAt 合并两边的修改，再推合并结果。
+                        const remotePrompts = await apiClient.listPrompts();
+                        const merged = mergePrompts(localData, remotePrompts);
+                        await ChromeStorage._setLocalPrompts(merged);
+                        await ChromeStorage.queuePromptSync(merged);
+                        await ChromeStorage.markPromptsClean(merged);
+                        return merged;
                     }
                     const remotePrompts = await apiClient.listPrompts();
 
-                    // 关键修复：
-                    // 不要无条件用远程数据覆盖本地！否则会出现：
-                    //   1. 跨设备刚上线时，本地新加但还没 sync 的提示词被远端旧版本覆盖
-                    //   2. 用户刚编辑完成，syncPrompts 还在 in-flight，远端返回旧数据
-                    // 改为：本地与远端都按 updatedAt 合并（新的优先），并把合并结果写回本地。
+                    // 非 dirty（本地无未同步修改）：远端整库覆盖本地，删除也能正常传播。
+                    // 并发窗口（本地刚编辑、savePrompts 的推送还在 in-flight）由
+                    // savePrompts 侧的 dirty 标记保护，不会走到这里丢数据。
                     await ChromeStorage._setLocalPrompts(remotePrompts);
                     return remotePrompts;
                 } catch {
-                    // 后端不可用时回退本地缓存
+                    // 后端不可用时回退本地缓存（dirty 标记保留，恢复连接后走合并）
                 }
             }
 
@@ -564,14 +624,18 @@ export class ChromeStorage {
     private static _suppressLocalChange = false;
     private static async markPromptsClean(prompts: Prompt[]): Promise<void> {
         const result = await chrome.storage.local.get(STORAGE_KEY);
-        if (JSON.stringify(result[STORAGE_KEY]) === JSON.stringify(prompts)) {
+        const stored = result[STORAGE_KEY];
+        // 规范化比较（键序无关）：相同内容才清 dirty。
+        // 若期间用户又编辑了（本地已变），dirty 保持，下次仍走合并推送。
+        if (Array.isArray(stored) && canonicalPrompts(stored) === canonicalPrompts(prompts)) {
             await chrome.storage.local.set({ [PROMPTS_DIRTY_KEY]: false });
         }
     }
 
     private static async markSettingsClean(settings: Settings): Promise<void> {
         const result = await chrome.storage.local.get(SETTINGS_KEY);
-        if (JSON.stringify(result[SETTINGS_KEY]) === JSON.stringify(settings)) {
+        const stored = result[SETTINGS_KEY];
+        if (stored && canonicalJson(stored) === canonicalJson(settings)) {
             await chrome.storage.local.set({ [SETTINGS_DIRTY_KEY]: false });
         }
     }

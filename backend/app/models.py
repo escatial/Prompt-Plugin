@@ -61,6 +61,29 @@ class Prompt(Base):
     user: Mapped[User] = relationship(back_populates="prompts")
 
 
+class PromptTrash(Base):
+    """回收站：sync / 删除操作丢弃的提示词快照，供误删或误覆盖后恢复。
+
+    整库替换式同步（PUT /api/prompts/sync）历史上会把服务器上其他设备的
+    新改动直接冲掉；入库前把被丢弃的行快照到这里，最坏情况也能一键找回。
+    """
+
+    __tablename__ = "prompt_trash"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    prompt_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    content: Mapped[str] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(String(100))
+    tags: Mapped[str] = mapped_column(Text, default="")
+    is_favorite: Mapped[bool] = mapped_column(Boolean, default=False)
+    prompt_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    prompt_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    delete_reason: Mapped[str] = mapped_column(String(20), default="sync")
+    deleted_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+
+
 class UserSetting(Base):
     __tablename__ = "user_settings"
 
