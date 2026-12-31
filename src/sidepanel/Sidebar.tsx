@@ -14,6 +14,7 @@ interface SidebarProps {
 const DEFAULT_WIDTH = 380;
 const MIN_WIDTH = 280;
 const MAX_WIDTH = 500;
+const SYNC_POLL_INTERVAL_MS = 30_000;
 
 const sendToContent = async (payload: any) => {
     // 关键修复：sidepanel 上下文拿不到准确的 tabId，必须通过 background 中转
@@ -101,6 +102,39 @@ const Sidebar: React.FC<SidebarProps> = () => {
         });
         return unsubscribe;
     }, [initialize, initializeSettings, replacePrompts]);
+
+    useEffect(() => {
+        if (!isApiConfigured) {
+            return;
+        }
+
+        let disposed = false;
+        let polling = false;
+
+        const pollRemotePrompts = async () => {
+            if (disposed || polling) {
+                return;
+            }
+
+            polling = true;
+            try {
+                // getPrompts merges dirty local edits before syncing and fetches
+                // the server snapshot when this device has no pending changes.
+                const prompts = await ChromeStorage.getPrompts();
+                if (!disposed) {
+                    replacePrompts(prompts);
+                }
+            } finally {
+                polling = false;
+            }
+        };
+
+        const timer = window.setInterval(pollRemotePrompts, SYNC_POLL_INTERVAL_MS);
+        return () => {
+            disposed = true;
+            window.clearInterval(timer);
+        };
+    }, [replacePrompts]);
     
     useEffect(() => {
         setIsFloating(settings.sidebarBehavior === 'floating');

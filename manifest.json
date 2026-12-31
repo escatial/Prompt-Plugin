@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "Prompt Sidebar v2.0.0",
-  "version": "2.2.0",
+  "name": "Prompt Sidebar v2.2.1",
+  "version": "2.2.1",
   "description": "A prompt sidebar for Chrome",
   "permissions": ["sidePanel", "storage", "activeTab", "scripting"],
   "host_permissions": [
